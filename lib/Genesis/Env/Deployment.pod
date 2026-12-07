@@ -324,7 +324,10 @@ One of:
 =item *
 
 A hashref mapping artifact type names to local file paths (write side
-on the way in).
+on the way in). An empty hashref means the record has no artifacts, as
+a terminate that left no files behind writes, so C<commit()> stores the
+record without any C<artifacts> keys. A hashref whose files are all
+missing still makes C<commit()> raise.
 
 =item *
 

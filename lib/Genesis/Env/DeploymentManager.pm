@@ -504,10 +504,9 @@ sub _base_artifacts {
 			# TODO: add the dev kit, the ops directory and the env and its ancestors.
 		};
 	} elsif ($action eq 'terminate') {
-		return {
-			log      => $env->deployment_cache_path_lookup('deploy_log'),
-			state    => $env->deployment_cache_path_lookup('state'),
-		};
+		# The terminate lists the files that outlived delete-env itself, because
+		# the deploy cache is gone by the time the record is built.
+		return {};
 	} else {
 		bail("Invalid action: %s", $action);
 	}

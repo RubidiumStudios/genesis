@@ -177,8 +177,12 @@ sub new {
 
 	# TDB: Should we automate the inclusion of derivable missing fields?
 
+	# An empty file hash is a record with nothing to archive, as a terminate
+	# that left no files behind writes, and not a set of files gone missing.
 	my $artifact_defn = undef;
-	if (my $artifacts = delete($data{artifacts})) {
+	my $artifacts = delete($data{artifacts});
+	undef $artifacts if ref($artifacts) eq 'HASH' && !keys %$artifacts;
+	if ($artifacts) {
 		# Chunked storage: write side splits a large blob across
 		# numbered vault keys (artifacts.0, artifacts.1, ...).  On read,
 		# the vault round-trip surfaces those keys as an array ref

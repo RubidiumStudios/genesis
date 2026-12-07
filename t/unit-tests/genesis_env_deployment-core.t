@@ -1332,6 +1332,97 @@ subtest 'commit()' => sub {
 	done_testing;
 };
 
+# A terminate can leave nothing on disk worth keeping, as when it is refused
+# before BOSH is asked anything, and its record must still be written.  A
+# deploy that produced no files is a real failure and stays one.
+subtest 'commit() of a record whose artifacts are listed by the caller' => sub {
+	my $tmpdir = tempdir(CLEANUP => 1);
+	my $recording_vault = sub {
+		my ($writes) = @_;
+		return Mock->new(
+			has          => sub { return 0 },
+			authenticate => sub { return $_[0] },
+			max_json_string_value_length => sub { 1024 * 1024 },
+			set_with_files => sub { push @$writes, [@_[1..$#_]]; return 1 },
+		);
+	};
+	my $terminate = sub {
+		my ($env, %artifacts) = @_;
+		return Genesis::Env::Deployment->new($env,
+			action          => 'terminate',
+			result          => 'success',
+			reason          => 'decommission',
+			genesis_version => '3.0.0',
+			user            => { shell => '/bin/bash' },
+			artifacts       => {%artifacts},
+		);
+	};
+
+	subtest 'an artifact-less terminate record commits' => sub {
+		my @writes;
+		my $env = make_mock_env(vault => $recording_vault->(\@writes));
+		$env->{workpath} = sub { "$tmpdir/$_[1]" };
+		my $d = $terminate->($env);
+		is_deeply([$d->artifact_types], [], 'an empty artifact list is no artifacts');
+		lives_ok { $d->commit() } 'the record commits with nothing to archive';
+		is(scalar(@writes), 1, 'the record is written once');
+		is_deeply($writes[0][2], {}, 'and carries no artifacts chunks');
+		done_testing;
+	};
+
+	subtest 'a terminate record archives the files it lists' => sub {
+		my @writes;
+		my $env = make_mock_env(vault => $recording_vault->(\@writes));
+		$env->{workpath} = sub { "$tmpdir/$_[1]" };
+		mkfile_or_fail("$tmpdir/test-env-output.log", "Deleting deployment...\n");
+		mkfile_or_fail("$tmpdir/test-env-state.json", '{"disks":["disk-1"]}');
+		my $d = $terminate->($env,
+			log   => "$tmpdir/test-env-output.log",
+			state => "$tmpdir/test-env-state.json",
+		);
+		my $chunks;
+		lives_ok {
+			# The chunk files are removed once written, so read them as they go.
+			$env->vault->{set_with_files} = sub {
+				$chunks = join('', map { slurp($_[3]{$_}) } sort keys %{$_[3]});
+				return 1;
+			};
+			$d->commit();
+		} 'the record commits with its files';
+		my $stored = Genesis::Env::Deployment->new({from_storage => 1}, $env,
+			action => 'terminate', result => 'success', reason => 'decommission',
+			genesis_version => '3.0.0', user => { shell => '/bin/bash' },
+			artifacts => $chunks,
+		);
+		is_deeply([$stored->artifact_types], [qw/log state/], 'both files come back from the archive');
+		is($stored->artifact('state'), '{"disks":["disk-1"]}', 'with the state the terminate left');
+		done_testing;
+	};
+
+	subtest 'a deploy record with no files still bails' => sub {
+		my @writes;
+		my $env = make_mock_env(vault => $recording_vault->(\@writes));
+		$env->{workpath} = sub { "$tmpdir/$_[1]" };
+		my $d = Genesis::Env::Deployment->new($env,
+			action          => 'deploy',
+			result          => 'success',
+			reason          => 'test deployment',
+			genesis_version => '3.0.0',
+			user            => { shell => '/bin/bash' },
+			kit             => { id => 'test/1.0', name => 'test', version => '1.0',
+			                     is_dev => 0, features => [] },
+			manifest        => { type => 'bosh', sha2 => 'abc123' },
+			artifacts       => { log => "$tmpdir/missing-output.log", manifest => "$tmpdir/missing.yml" },
+		);
+		throws_ok { $d->commit() } qr/No artifacts to archive/,
+			'a deploy whose files are all missing is still an error';
+		is(scalar(@writes), 0, 'and no record is written');
+		done_testing;
+	};
+
+	done_testing;
+};
+
 
 # ###########################################################################
 #

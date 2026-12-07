@@ -649,7 +649,10 @@ Returns a hashref of deployment artifact paths keyed by artifact type.
 
 For C<'deploy'> actions the hashref contains: C<log>, C<manifest>,
 C<unpruned>, C<vars>, C<state>, C<store>, and C<secrets> (an arrayref of Vault
-paths). For C<'terminate'> actions only C<log> and C<state> are included.
+paths). For C<'terminate'> actions the hashref is empty, because the deploy
+cache is gone by the time a terminate's record is built, so the terminate
+lists the files that outlived C<bosh delete-env> itself through the
+C<artifacts> option of C<build()>.
 
 B<Parameters:>
 

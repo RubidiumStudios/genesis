@@ -787,6 +787,17 @@ subtest 'current_state() method' => sub {
 # ===========================================================================
 # Section 3g: build() & next_sequence_number()
 # ===========================================================================
+subtest '_base_artifacts() for a terminate' => sub {
+	# A terminate names the files that exist after delete-env itself, since
+	# the deploy cache may be gone by the time its record is built.
+	my $env = make_mock_env();
+	$env->{deployment_cache_path_lookup} = sub { "/tmp/test-$$-cache/$_[1]" };
+	my $mgr = Genesis::Env::DeploymentManager->new($env);
+	is_deeply($mgr->_base_artifacts('terminate'), {},
+		'terminate base artifacts are empty');
+	done_testing;
+};
+
 subtest 'build() method' => sub {
 
 	subtest 'build with result=assumed returns Deployment object' => sub {
