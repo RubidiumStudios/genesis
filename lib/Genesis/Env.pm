@@ -6868,6 +6868,14 @@ sub terminate {
 				$staged->{$type} = "$stage/".basename($file);
 				copy_or_fail($file, $staged->{$type});
 			}
+			# A store that keeps local copies keeps this one too, as a failed
+			# create-env does, because a repository store has no record to
+			# read the state from, and the copy it would read is otherwise
+			# the state from before this terminate.
+			if ($rc && $self->manifest_store ne 'exodus') {
+				mkdir_or_fail($self->path(".genesis/manifests")) unless -d $self->path(".genesis/manifests");
+				$self->_copy_cached_files_to_repository('state', 'store');
+			}
 		}
 		$self->deployment_cache_cleanup;
 		$ok = ($rc == 0);

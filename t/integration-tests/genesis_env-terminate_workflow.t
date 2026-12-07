@@ -960,7 +960,7 @@ EOS
 	my $local_copy = sub { $env->path('.genesis/manifests/'.$env->name.$_[0]) };
 
 	subtest "create-env terminate state sources" => sub {
-		plan tests => 2;
+		plan tests => 3;
 
 		subtest "repository mode hands delete-env the local state and store" => sub {
 			plan tests => 5;
@@ -978,6 +978,30 @@ EOS
 			is($handed{state}, qq({"current_vm_cid":"vm-repo"}\n), "delete-env is handed the local state");
 			is($handed{store}, "store: repo\n", "and the local store");
 			ok(defined $handed{manifest}, "and a regenerated manifest");
+			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
+			unlink $local_copy->('-store.yml');
+		};
+
+		subtest "repository mode keeps what a failed delete-env left for the next terminate" => sub {
+			plan tests => 5;
+			reset_exodus_data($env, reason => 'record test deploy');
+			reset_secrets($env);
+			$env->top->config->set('manifest_store', 'repository');
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-before"}\n));
+			my %handed;
+			my ($rc) = $create_env_terminate->(\%handed,
+				delete_rc => 1, left_state => qq({"current_vm_cid":"vm-partial"}\n));
+			ok(defined($rc) && !$rc, "the failed delete-env fails the terminate");
+			is(main::slurp($local_copy->('-state.json')), qq({"current_vm_cid":"vm-partial"}\n),
+				"the local state copy is now what delete-env left");
+
+			sleep 1; # Records are keyed by the second they are written in.
+			%handed = ();
+			($rc) = $create_env_terminate->(\%handed);
+			$env->top->config->set('manifest_store', 'hybrid');
+			ok($rc, "the next terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-partial"}\n), "and is handed what the failed one left");
 			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
 			unlink $local_copy->('-store.yml');
 		};
