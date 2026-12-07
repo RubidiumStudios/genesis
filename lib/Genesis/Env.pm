@@ -3936,7 +3936,7 @@ sub dependencies_read {
 # warning says nothing.
 sub deployed_record {
 	my ($self) = @_;
-	my $deployment = $self->with_vault->deployments->latest_successful
+	my $deployment = $self->with_vault->deployments->latest_successful(action => 'deploy')
 		or return undef;
 
 	# The two timestamps are the record's own, read through the deployment's

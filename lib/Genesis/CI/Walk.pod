@@ -933,6 +933,12 @@ has certified nothing.  Nothing here ever falls back to control's tip,
 because that asserts a deploy that did not happen and empties the set that
 holds the descendants.
 
+Only deploy records are read.  A terminate writes a record too, and its git
+block is whatever HEAD the operator stood on, so reading it would certify a
+commit nothing deployed.  How a terminated environment should hold or release
+its descendants is undecided, and until it is, the environment stays certified
+by its last deploy, which is what the walk saw before terminates were recorded.
+
 B<Parameters:>
 
 =over 4

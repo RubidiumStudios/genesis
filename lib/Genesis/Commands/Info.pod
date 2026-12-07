@@ -79,7 +79,9 @@ environment.  When C<$timestamp> is provided the function locates the
 historical deployment whose timestamp matches (after stripping separator
 characters); otherwise it uses the most recent successful deployment, falling
 back to a synthesized record from current exodus data if no audit log entry
-exists.
+exists.  The most recent successful record may be a terminate, which is shown
+as a termination, and a record that archived no files says "no artifacts"
+under its archived files.
 
 When the C<--print-artifact> option is set, retrieves and prints a single
 named artifact from the deployment and returns there.  When

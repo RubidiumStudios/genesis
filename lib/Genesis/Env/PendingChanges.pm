@@ -500,7 +500,8 @@ sub _record {
 	my ($self) = @_;
 	# A history that cannot be read raises.  Taken as no record, it would
 	# report an environment nobody could look at as never deployed.
-	$self->{record} = $self->{env}->with_vault->deployments->latest_successful
+	# Deploy records alone, so a terminate changes nothing compared here.
+	$self->{record} = $self->{env}->with_vault->deployments->latest_successful(action => 'deploy')
 		unless exists $self->{record};
 	return $self->{record};
 }

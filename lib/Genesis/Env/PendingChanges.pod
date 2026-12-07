@@ -361,7 +361,9 @@ B<Examples:>
 
 =head2 _record()
 
-The newest successful deployment record, read once.
+The newest successful deploy record, read once.  Terminate records are passed
+over, so the commits, the manifest comparison, and the "Last deployed" summary
+are measured against the last deploy whether or not a terminate came after it.
 
 B<Returns:> the C<Genesis::Env::Deployment>, or undef when the environment
 has no successful deployment on record.

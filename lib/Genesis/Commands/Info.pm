@@ -253,6 +253,9 @@ sub information {
 						$artifact->{sha2} ? $artifact->{sha2} =~ s/^([a-f0-9]{6}).*([a-f0-9]{6})$/$1...$2/ir : 'n/a'
 					);
 				}
+			} else {
+				# A terminate that left no files behind archives none.
+				$out .= "[[  #I{             } >>#Ki{no artifacts}\n";
 			}
 		}
 

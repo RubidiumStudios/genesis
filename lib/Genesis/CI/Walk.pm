@@ -474,7 +474,8 @@ sub certified_for {
 	}
 
 	my $deployment;
-	unless (eval {$deployment = $with_vault->deployments->latest_successful; 1}) {
+	# Deploy records alone: a terminate's git block is the operator's HEAD.
+	unless (eval {$deployment = $with_vault->deployments->latest_successful(action => 'deploy'); 1}) {
 		my $failure = $@;
 		return {state => 'unreadable', error => _load_error($failure),
 			exit_code => _error_code($failure)};
