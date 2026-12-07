@@ -1389,6 +1389,54 @@ subtest 'a successful terminate stops when the exodus secret cannot be read' => 
 	ok(!grep({/^(?:rm|set)\b/ || /\s--\s/} @calls), 'and nothing was removed or written');
 };
 
+subtest 'a terminate whose record cannot be written says the deployment is gone' => sub {
+	plan tests => 13;
+	my $env = exodus_env();
+	require Service::Vault;
+	my $vault = Service::Vault->new('https://vault.example.com:8200', 'test-vault', 1, '', undef, '/secret/');
+	my $base = $env->exodus_base;
+
+	# The BOSH deployment is deleted by the time exodus is written, so
+	# "the environment is running" would be false, and the stop says what
+	# happened to the exodus data and how to finish.
+	my $stop = sub {
+		my (%o) = @_;
+		no warnings 'redefine';
+		local *Genesis::Env::vault = sub { $vault };
+		local *Genesis::Env::manifest_store = sub { 'hybrid' };
+		local *Service::Vault::authenticated = sub { 1 };
+		local *Service::Vault::authenticate = sub { $_[0] };
+		local *Service::Vault::read_flattened_secret = sub { $o{stored} ? {dated => 'then'} : {} };
+		local *Service::Vault::replace = sub { die "permission denied\n" if $o{replace_fails}; 1 };
+		local *Genesis::Env::_create_deployment_audit_log = sub { die "the record was refused\n" };
+		use warnings 'redefine';
+		eval { quietly { $env->update_deployment_exodus('terminate', 'success', quiet => 1) }; 1 }
+			and return undef;
+		return "$@" =~ s/\s+/ /gr;
+	};
+
+	my $said = $stop->(stored => 1);
+	like($said, qr/The BOSH deployment for lab-mgmt has been deleted, but Genesis could not record the termination in Vault/,
+		'a record that fails says the deployment is deleted and the termination unrecorded');
+	like($said, qr/\Q$base\E was removed\./, 'that the exodus data was removed');
+	like($said, qr/Until the record exists, Genesis treats lab-mgmt as deployed\./, 'what Genesis reads until then');
+	like($said, qr/Fix the Vault error above, then run `?genesis lab-mgmt terminate`? again\./, 'and how to finish');
+	like($said, qr/the record was refused/, 'under the error that stopped it');
+	unlike($said, qr/The environment is running/, 'and never that the environment is running');
+
+	$said = $stop->(stored => 1, replace_fails => 1);
+	like($said, qr/has been deleted, but Genesis could not record the termination/,
+		'a removal that fails says the same of the deployment');
+	like($said, qr/\Q$base\E is still present\./, 'that the exodus data is still there');
+	like($said, qr/permission denied/, 'under the error that stopped it');
+	like($said, qr/Fix the Vault error above, then run `?genesis lab-mgmt terminate`? again\./, 'and how to finish');
+
+	$said = $stop->(stored => 0);
+	like($said, qr/could not record the termination in Vault/, 'with nothing stored, the record failing still stops it');
+	unlike($said, qr/exodus data at/, 'without a word about exodus data there was none of');
+	like($said, qr/Until the record exists, Genesis treats lab-mgmt as deployed\./, 'saying what Genesis reads until then');
+};
+
 subtest 'a successful deploy stops when the exodus secret cannot be read, and says the deployment is up' => sub {
 	plan tests => 8;
 	my $env = exodus_env();
@@ -1431,6 +1479,6 @@ subtest 'a successful deploy stops when the exodus secret cannot be read, and sa
 	ok(!grep({/^(?:rm|set)\b/ || /\s--\s/} @calls), 'and nothing was removed or written');
 };
 
-done_testing;  # 24 subtests + 4 use_ok calls = 28 tests total
+done_testing;  # 25 subtests + 4 use_ok calls = 29 tests total
 
 # vim: ts=2 sw=2 sts=2 noet fdm=marker foldlevel=1 nu

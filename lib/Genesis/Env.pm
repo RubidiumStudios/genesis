@@ -6466,6 +6466,7 @@ sub update_deployment_exodus {
 	# for what the vault said of it.
 	my @errors = ();
 	my $failed;
+	my $replaced = 0;
 	info(
 		"[[  - >>%s",
 		$info_msg
@@ -6483,6 +6484,8 @@ sub update_deployment_exodus {
 			# replace keeps them, and what safe says of them, out of the logs.
 			$failed = $@;
 			push @errors, "Failed to set exodus data in vault: ".(Genesis::raised($failed) ? $failed->msg : $failed);
+		} else {
+			$replaced = 1;
 		}
 	} else {
 		debug("$action failed, not updating exodus in vault");
@@ -6522,21 +6525,38 @@ sub update_deployment_exodus {
 	$self->vault->set($self->exodus_base, 'sequence' => $deploy_sequence)
 		if defined $deploy_sequence && !@errors;
 
-	if (@errors) {
+	if (@errors && $action eq 'terminate') {
+		# BOSH has already deleted the deployment by the time we get here,
+		# and until the record exists the history still reads as deployed.
+		# Whether the exodus data went first depends on which write failed,
+		# so the operator is told which.  A second terminate is let through
+		# in this state, and it writes the record.
+		my $exodus_left = !$is_stored ? ''
+			: sprintf("The exodus data at #C{%%s} %s.  ", $replaced ? 'was removed' : 'is still present');
+		bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($failed),
+			"The BOSH deployment for #C{%s} has been deleted, but Genesis could ".
+			"not record the termination in Vault:%s\n\n".
+			$exodus_left.
+			"Until the record exists, Genesis treats #C{%s} as deployed.  Fix the ".
+			"Vault error above, then run #C{genesis %s terminate} again.",
+			$self->{name},
+			join("\n[[  - >>", '', @errors),
+			($is_stored ? $self->exodus_base : ()),
+			$self->{name}, $self->{name}
+		);
+	} elsif (@errors) {
 		# BOSH has already deployed by the time we get here, so a vault that
 		# has gone away leaves an environment that is running and a record
 		# that does not say so, and the operator needs both facts in one
 		# message.  That is H37, and UNAVAILABLE is what it costs.
 		bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($failed),
-			"#C{%s} %s, but its deployment record was not written:%s\n\n".
+			"#C{%s} deployed, but its deployment record was not written:%s\n\n".
 			"The environment is running.  Restore write access to #C{%s} at ".
 			"the vault #C{%s} and run #C{genesis %s info} to confirm what is ".
-			"recorded, then %s only if the record is still missing.",
+			"recorded, then redeploy only if the record is still missing.",
 			$self->{name},
-			$action eq 'deploy' ? 'deployed' : 'terminated',
 			join("\n[[  - >>", '', @errors),
 			$self->exodus_base, $self->vault->url, $self->{name},
-			$action eq 'deploy' ? 'redeploy' : 'terminate again'
 		);
 	}
 
