@@ -701,7 +701,7 @@ EOF
 	# Subtest 6: every terminate attempt writes its record
 	# ------------------------------------------------------------------
 	subtest "terminate writes its record" => sub {
-		plan tests => 7;
+		plan tests => 9;
 
 		my $terminate = sub {
 			my (%o) = @_;
@@ -859,8 +859,108 @@ EOS
 			ok(-f $manifest, "the local manifest copy keeps its rule for an exodus store");
 			unlink $manifest;
 		};
+
+		# The delete has gone through when the secrets are removed, so a
+		# removal that fails still leaves a terminated environment, and the
+		# record, the exodus data, and the local state copy say so.  The
+		# terminate stops with an error that names what is left and the
+		# command that finishes it, and never returns to the success message.
+		my $secrets_fail = sub {
+			my (%o) = @_;
+			reset_exodus_data($env, reason => 'record test deploy');
+			reset_secrets($env);
+			$env->top->config->set('manifest_store', 'exodus');
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			my $state = $env->path('.genesis/manifests/'.$env->name.'-state.json');
+			put_file($state, "{}\n");
+			my $count = scalar(deployment_lookup($env));
+
+			no warnings 'redefine';
+			local *Genesis::Env::Secrets::Plan::_remove_secrets = sub {
+				return ({ok => 1, error => 1}, "generated secrets removed");
+			};
+			my ($rc, $err);
+			my $out = combined_from {
+				local $ENV{GENESIS_NO_UTF8} = 1;
+				$rc = eval {
+					$env->terminate(
+						force        => 1,
+						noprompt     => 1,
+						reason       => 'record test',
+						flags        => '--force --no-user-secrets --yes',
+						resources    => 0,
+						secrets      => 1,
+						user_secrets => 0,
+						credhub      => 0,
+						networking   => 0,
+					);
+				};
+				$err = $@;
+			};
+			$env->top->config->set('manifest_store', 'hybrid');
+			$env->deployments->reset;
+			delete $env->{deployment_state};
+
+			ok(!defined($rc), "the terminate does not return to the success message");
+			like("$err", qr/deployment for termination-test was deleted/i,
+				"its error says the deployment was deleted");
+			like("$err", qr/secrets .*were not removed/s, "and that the secrets were not removed");
+			like("$err", qr/genesis termination-test remove-secrets 'type!=userprovided'/,
+				"and gives the command that finishes the cleanup");
+			ok(Genesis::raised($err) && ($err->exitcode // 1), "and it stops the command, which exits non-zero");
+			unlike($out, qr/terminated successfully/, "no success message is printed");
+			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+			my $record = $newest->();
+			is($record->action, 'terminate', "the newest record is the terminate");
+			is($record->result, 'post-failed', "its result says the delete succeeded and a later step failed");
+			ok($record->succeeded, "so it counts as the cutoff for state lookups");
+			like($record->error, qr/secrets/, "its error names the secrets");
+			is($env->deployment_state, 'terminated', "the environment reads as terminated");
+			my $exodus = scalar($env->exodus_lookup());
+			ok(!defined($exodus) || !keys(%$exodus), "the exodus data is cleared");
+			ok(!-f $state, "the local state copy is removed");
+			like($log_of->($record), qr/^Outcome: Termination succeeded, but removing its generated secrets failed\.$/m,
+				"and its archived log says the same");
+			return $record;
+		};
+
+		subtest "a director terminate whose secrets removal fails is still recorded" => sub {
+			plan tests => 15;
+			$secrets_fail->();
+		};
+
+		subtest "a create-env terminate whose secrets removal fails is still recorded" => sub {
+			plan tests => 16;
+			require Service::BOSH::CreateEnvProxy;
+			no warnings 'redefine';
+			local *Genesis::Env::use_create_env = sub { 1 };
+			local $env->{__bosh};
+			my $deleted;
+			local *Service::BOSH::CreateEnvProxy::delete_env = sub {
+				my ($self, $manifest, %o) = @_;
+				$deleted = -f $manifest && -f $o{state};
+				unlink $o{state};
+				return ("Deleting deployment... Finished", 0, undef);
+			};
+			my $source = bless({env => $env}, "TerminateTestSource");
+			local *Genesis::Env::_terminate_state_source = sub { $source };
+			$secrets_fail->();
+			ok($deleted, "delete-env is handed the manifest and state");
+		};
 	};
 };
+
+# The last deploy of a create-env environment, as the terminate reads it to
+# hand its manifest and state to delete-env.
+package TerminateTestSource {
+	sub succeeded      { 1 }
+	sub artifact_types { qw/manifest state/ }
+	sub extract_artifacts_to {
+		my ($self, $dir, @types) = @_;
+		main::put_file($self->{env}->deployment_cache_path_lookup($_), "--- {}\n") for @types;
+		return 1;
+	}
+}
 
 =norun
 subtest "terminating a create_env deployment with a hook" => sub {

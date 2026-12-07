@@ -6856,12 +6856,18 @@ sub terminate {
 	# The log is written once the outcome is known, and the record archives it
 	# with whatever was staged, keeping only the files that hold something.
 	my $artifacts = {};
+	my $write_log;
 	unless ($dryrun) {
 		my ($ran) = grep {ref($_) eq 'HASH'} @{$results}{qw/delete_env delete_deployment/};
 		if ($ran) {
 			mkdir_or_fail($stage) unless -d $stage;
-			$staged->{log} = $self->_save_deploy_log(
-				"$stage/".$self->name."-output.log", $ran->{msg}, $ran->{rc},
+			# Kept, so a later step that fails can restate the outcome.
+			$write_log = sub {
+				$self->_save_deploy_log(
+					"$stage/".$self->name."-output.log", $ran->{msg}, $ran->{rc}, $_[0]
+				);
+			};
+			$staged->{log} = $write_log->(
 				!$ok      ? 'Termination failed.'
 				: $ok == 2 ? 'Termination succeeded, but cleaning up unused resources failed.'
 				:            'Termination succeeded.'
@@ -7039,12 +7045,17 @@ sub terminate {
 		}
 	}
 
+	# The deployment is gone by the time the secrets are removed, so a removal
+	# that fails does not undo the terminate.  It is recorded, and exodus is
+	# cleared, as for a full success, with a post-failed result, which still
+	# counts as the successful terminate that state lookups stop at, so the
+	# next create-env deploy starts fresh.  The command then stops with an
+	# error that names the secrets left and the command that removes them.
+	my $secrets_left;
 	if (scalar @removed_secrets) {
-		$self->notify(
-			"removing #r{%s} secrets...",
-			join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ())),
-		);
-		my ($results, $msg) = $self->secrets_plan->_remove_secrets(
+		my $kinds = join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ()));
+		$self->notify("removing #r{%s} secrets...", $kinds);
+		my ($results) = $self->secrets_plan->_remove_secrets(
 			\@removed_secrets,
 			verbose => 1,
 			confirm => 'none',
@@ -7052,8 +7063,14 @@ sub terminate {
 		);
 		if ($results->{error}) {
 			info("#r{error!}");
-			error("Failed to remove secrets: %s", $msg);
-			return 0;
+			my $remedy = join(' ', 'genesis', $self->name, 'remove-secrets',
+				$clean_up{secrets} && $clean_up{user_secrets} ? ()
+				: $clean_up{secrets} ? "'type!=userprovided'"
+				: 'type=userprovided'
+			);
+			$secrets_left = {kinds => $kinds, remedy => $remedy};
+			$write_log->("Termination succeeded, but removing its $kinds secrets failed.")
+				if $write_log;
 		} else {
 			info("#g{done.}");
 		}
@@ -7068,7 +7085,7 @@ sub terminate {
 		# deployment audit data to indicate the deployment has been terminated
 		# Set exodus data to indicate the deployment has been terminated
 		$self->vault->authenticate;
-		my $result = [
+		my $result = $secrets_left ? Genesis::Env::Deployment::action_post_failed : [
 			Genesis::Env::Deployment::action_failed,
 			Genesis::Env::Deployment::action_succeeded,
 			Genesis::Env::Deployment::action_post_failed,
@@ -7080,6 +7097,11 @@ sub terminate {
 			started   => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
 			artifacts => $artifacts,
 			quiet     => 1,
+			($secrets_left ? (error => sprintf(
+				"The deployment was deleted, but its %s secrets were not all removed; ".
+				"run `%s` to finish removing them.",
+				$secrets_left->{kinds}, $secrets_left->{remedy}
+			)) : ()),
 		);
 	} else {
 		# No exodus deployment audit data to update, so just remove the base exodus data
@@ -7094,6 +7116,13 @@ sub terminate {
 		'-state.yml', '-state.json',
 		$self->manifest_store ne 'exodus' ? ('.yml', '.vars', '-store.yml') : ()
 	);
+
+	bail(
+		"The BOSH deployment for #C{%s} was deleted, but its %s secrets were not ".
+		"removed from the vault; see the error above.\n\n".
+		"Run #C{%s} to finish removing them.",
+		$self->name, $secrets_left->{kinds}, $secrets_left->{remedy}
+	) if $secrets_left;
 	return 1;
 }
 
