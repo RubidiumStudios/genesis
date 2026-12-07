@@ -4784,6 +4784,7 @@ sub last_deployed_manifest {
 	my $results = undef;
 	my $start = gettimeofday;
 	my @errors;
+	my $terminated = 0;
 	while (1) {
 		if ($self->manifest_store ne 'repository') {
 			my $deploy_date = $self->exodus_lookup('dated');
@@ -4793,7 +4794,16 @@ sub last_deployed_manifest {
 			my $deployment = $self->deployments->latest;
 			info("#G{done}" . pretty_duration(gettimeofday - $start));
 			$start = gettimeofday;
-			if ($deployment && $deployment->action eq 'deploy') {
+			if ($deployment && $deployment->action eq 'terminate') {
+				# The environment was terminated after its last deploy, so
+				# nothing older describes what exists, and the exodus and
+				# repository copies are not consulted.
+				info("  - found the termination of %s; nothing is deployed.", $deployment->timestamp);
+				$terminated = 1;
+				$results = $just_return ? [undef, undef, undef, undef] : {not_found => 1};
+				push(@errors, "No previously deployed manifest found.") unless $opts{fail_on_error};
+				last;
+			} elsif ($deployment && $deployment->action eq 'deploy') {
 				info({pending => 1},
 					"  - found manifest in exodus/deployments - retrieving..."
 				);
@@ -5032,7 +5042,7 @@ sub last_deployed_manifest {
 	}
 
 	# Check if we have to try harder to find a state file
-	if ($self->use_create_env && ref($results) eq 'HASH' && !exists($results->{state})) {
+	if (!$terminated && $self->use_create_env && ref($results) eq 'HASH' && !exists($results->{state})) {
 		# No state file found in the exodus-deployments data, so check
 		# repository for it.
 		my $local_path = $self->path(".genesis/manifests/".$self->name."-state.json");
@@ -5288,6 +5298,19 @@ sub deployment_cache_path_lookup {
 	} if $descriptor eq 'existing';
 	bug("Invalid deployment cache path: %s", $descriptor) unless exists($files->{$descriptor});
 	return $files->{$descriptor};
+}
+
+# }}}
+# _terminate_state_source - the record whose state and manifest a create-env terminate hands to delete-env {{{
+#
+# The newest record that archived both, failed ones included, because a
+# failed create-env or a failed delete-env still rewrote the state file.  A
+# failed terminate's state is what is left after it, so it is the input to
+# the next terminate.  The search never reaches past a successful terminate.
+sub _terminate_state_source {
+	my ($self) = @_;
+	return $self->deployments->latest(artifacts => ['state', 'manifest'], since_terminate => 1)
+		// $self->deployments->latest(artifacts => ['manifest'], since_terminate => 1);
 }
 
 # }}}
@@ -5722,8 +5745,10 @@ sub _recovered_create_env_state {
 	# newest one.
 	return {} if $self->manifest_store eq 'repository';
 
+	# A successful terminate destroyed what any older state describes, so the
+	# first deploy after it starts fresh.
 	my $deployment = $self->deployments->latest(
-		action => 'deploy', artifacts => ['state']
+		action => 'deploy', artifacts => ['state'], since_terminate => 1
 	);
 	return {} unless $deployment && !$deployment->succeeded;
 
@@ -6662,13 +6687,12 @@ sub terminate {
 			# whole artifact set from it: its manifest is the one whose
 			# releases and CPI created the resources the state now records, and
 			# `bosh delete-env` has to be handed the two together.
-			my $last_deployment = $self->deployments->latest(
-				action => 'deploy', artifacts => ['state', 'manifest']
-			) // $self->deployments->latest(action => 'deploy');
+			my $last_deployment = $self->_terminate_state_source;
 
 			info(
-				"[[  - >>The newest state file comes from the failed deployment of %s; ".
-				"using that deployment's manifest along with it.",
+				"[[  - >>The newest state file comes from the failed %s of %s; ".
+				"using that record's manifest along with it.",
+				$last_deployment->action eq 'terminate' ? 'termination' : 'deployment',
 				$last_deployment->timestamp
 			) if $last_deployment && !$last_deployment->succeeded;
 

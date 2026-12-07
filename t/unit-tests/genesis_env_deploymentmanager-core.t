@@ -660,6 +660,66 @@ subtest 'latest() method' => sub {
 	done_testing;
 };
 
+# A successful terminate is a boundary in the history: what came before it
+# describes resources delete-env has already destroyed.
+subtest 'latest() with since_terminate' => sub {
+	my $dir = tempdir(CLEANUP => 1);
+	my $with_state = sub {
+		my ($d) = @_;
+		my $file = "$dir/".$d->timestamp."-state.json";
+		mkfile_or_fail($file, '{"current_vm_cid":"vm-'.$d->timestamp.'"}');
+		$d->{artifacts} = {format => 'local-file-hash', data => {state => $file}};
+		return $d;
+	};
+
+	subtest 'latest with since_terminate stops at a successful terminate' => sub {
+		# Chronological: deploy, failed deploy, terminate
+		my $deployments = make_deployment_set(3,
+			actions => ['deploy', 'deploy', 'terminate'],
+			results => ['success', 'failed', 'success'],
+		);
+		$with_state->($_) for @$deployments[1,2];
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(artifacts => ['state'], since_terminate => 1), undef,
+			'no state is found across the terminate');
+		is($mgr->latest(action => 'deploy', include_failed => 1, since_terminate => 1), undef,
+			'nor any deploy at all');
+		is($mgr->latest(artifacts => ['state']), $deployments->[1],
+			'without the option the failed deploy before it is still found');
+		done_testing;
+	};
+
+	subtest 'latest with since_terminate sees records newer than the terminate' => sub {
+		# Chronological: deploy, terminate, failed deploy
+		my $deployments = make_deployment_set(3,
+			actions => ['deploy', 'terminate', 'deploy'],
+			results => ['success', 'success', 'failed'],
+		);
+		$with_state->($_) for @$deployments[0,2];
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(action => 'deploy', artifacts => ['state'], since_terminate => 1),
+			$deployments->[0], 'the failed deploy after the terminate is returned');
+		done_testing;
+	};
+
+	subtest 'a failed terminate is not a boundary' => sub {
+		# Chronological: deploy, failed terminate
+		my $deployments = make_deployment_set(2,
+			actions => ['deploy', 'terminate'],
+			results => ['success', 'failed'],
+		);
+		$with_state->($_) for @$deployments;
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(action => 'deploy', artifacts => ['state'], since_terminate => 1),
+			$deployments->[1], 'the deploy before it is still reachable');
+		is($mgr->latest(artifacts => ['state'], since_terminate => 1),
+			$deployments->[0], 'and the failed terminate is returned when it carries state');
+		done_testing;
+	};
+
+	done_testing;
+};
+
 subtest 'latest_successful() method' => sub {
 
 	subtest 'returns latest successful deploy' => sub {
@@ -719,6 +779,17 @@ subtest 'latest_successful() method' => sub {
 		my $d = $mgr->latest_successful(action => 'terminate');
 		ok(defined $d, 'got a terminate deployment');
 		is($d->action, 'terminate', 'action is terminate');
+		done_testing;
+	};
+
+	subtest 'latest_successful filters by action' => sub {
+		# Chronological: deploy, terminate
+		my $deployments = make_deployment_set(2,
+			actions => ['deploy', 'terminate'],
+		);
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest_successful(action => 'deploy'), $deployments->[1],
+			'a newer successful terminate is skipped');
 		done_testing;
 	};
 

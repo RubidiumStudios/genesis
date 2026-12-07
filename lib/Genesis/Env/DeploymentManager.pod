@@ -256,6 +256,17 @@ retry would start from stale state, deleting a VM already gone and uploading
 the stemcell again, leaving one orphaned template per attempt. Do not narrow
 this without moving those callers to C<include_failed =E<gt> 1> explicitly.
 
+=item C<since_terminate>
+
+If true, the newest-first scan stops at the first successful terminate, so no
+record older than it is returned. A successful terminate destroyed what every
+older record describes, and a create-env deploy or terminate that adopted an
+older state file would hand bosh a VM and disk that no longer exist. A failed
+terminate is not a boundary, because it may have left the environment partly
+deployed. The option composes with the other filters, so
+C<latest(artifacts =E<gt> ['state'], since_terminate =E<gt> 1)> is the newest
+record carrying a state file since the last successful terminate.
+
 =back
 
 B<Returns:> The most recent matching C<Genesis::Env::Deployment> object, or

@@ -126,6 +126,10 @@ sub latest {
 	return undef unless $deployments && @$deployments;
 
 	for my $deployment ($deployments->@*) {
+		# A successful terminate destroyed what every older record describes;
+		# a failed one may have left the environment partly deployed.
+		last if $options{since_terminate}
+			&& $deployment->lookup('action') eq 'terminate' && $deployment->succeeded;
 		next if $options{action} && $deployment->lookup('action') ne $options{action};
 		next if $options{result} && $deployment->lookup('result') ne $options{result};
 		next if !$include_failed && $deployment->lookup('result') eq $deployment->action_failed;
