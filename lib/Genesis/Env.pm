@@ -5234,7 +5234,13 @@ sub check {
 # deployment_cache_setup - create the deployment cache directory {{{
 sub deployment_cache_setup {
 	my ($self) = @_;
-	my $deploy_cache = $self->top->path('.genesis/deploy-cache/'.$self->name);
+	return $self->_deployment_cache_at($self->top->path('.genesis/deploy-cache/'.$self->name));
+}
+
+# }}}
+# _deployment_cache_at - use a directory as the deployment cache {{{
+sub _deployment_cache_at {
+	my ($self, $deploy_cache) = @_;
 	mkdir_or_fail($deploy_cache) unless -d $deploy_cache;
 
 	$self->{__deployment_cache_path} = $deploy_cache;
@@ -6598,9 +6604,6 @@ sub terminate {
 		) unless length($reason//'') > $min_reason_length;
 	}
 
-	# Set up deployment cache early so it's available for all termination paths
-	$self->deployment_cache_setup;
-
 	# TODO: Do we want to support a full reset where all exodus data and secrets are removed?
 	#my $full_reset = delete($opts{'deployment-history'})//0;
 	#if ($full_reset && !$clean_up{secrets} && !$clean_up{user_secrets}) {
@@ -6694,6 +6697,13 @@ sub terminate {
 		);
 	}
 
+	# The cache is set up only now, so a terminate that was refused or whose
+	# before-hook failed leaves none behind, and the cache an interrupted
+	# deploy keeps for a rejoin stays as it was.  A dry run deletes nothing,
+	# so it works in a scratch cache under the work path instead.
+	$dryrun ? $self->_deployment_cache_at($self->workpath('dry-run-cache'))
+	        : $self->deployment_cache_setup;
+
 	$self->notify(
 		"terminating %s environment...%s",
 		$self->use_create_env ? 'create-env' : 'deployed',
@@ -6705,7 +6715,7 @@ sub terminate {
 		# A deploy that was interrupted keeps its cache for a rejoin, and what
 		# it left there is neither what delete-env is handed nor what the
 		# record archives, so the cache starts empty.
-		unlink $_ for values %{$self->deployment_cache_path_lookup('existing')};
+		unlink $_ for $dryrun ? () : values %{$self->deployment_cache_path_lookup('existing')};
 
 		# Gather all the files needed to send to delete-env
 		my $files = {};

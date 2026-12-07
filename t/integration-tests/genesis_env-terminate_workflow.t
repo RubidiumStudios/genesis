@@ -13,6 +13,7 @@ use Test::Output;
 use Test::Exit;
 use Cwd qw/cwd abs_path/;
 use Time::Piece;
+use File::Path qw/rmtree/;
 
 # Initialize Genesis
 use_ok 'Genesis::Config';
@@ -154,7 +155,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 10;
+	plan tests => 11;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -1020,6 +1021,109 @@ EOS
 			ok($rc, "the terminate succeeds");
 			is($handed{state}, qq({"current_vm_cid":"vm-local"}\n), "delete-env is handed the local state");
 			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 8: a terminate that deletes nothing leaves the deploy cache
+	# as it found it
+	# ------------------------------------------------------------------
+	# The kit's terminate hook, written into the dev kit, or taken away
+	# when the code is undef.
+	my $hook_file = sub { $env->kit->path('hooks/terminate'.($_[0] eq 'pm' ? '.pm' : '')) };
+	my $set_hook = sub {
+		my ($kind, $code) = @_;
+		unlink $hook_file->($_) for qw/sh pm/;
+		if (defined $code) {
+			put_file($hook_file->($kind), $code);
+			chmod(0755, $hook_file->($kind));
+		}
+		delete $env->kit->{__hook_check};
+	};
+	my $undeploy = sub {
+		$env->vault->clear($env->exodus_base, 1);
+		$env->deployments->reset;
+		delete $env->{deployment_state};
+	};
+	# What an interrupted deploy keeps in the cache for a rejoin.
+	my $interrupted_cache = sub {
+		my $files = $env->deployment_cache_setup;
+		put_file($files->{$_}, "kept $_\n") for qw/manifest vars state/;
+		return {map {($_ => $files->{$_})} qw/manifest vars state/};
+	};
+	my $cache_kept = sub {
+		my ($kept) = @_;
+		return !grep {!-f $kept->{$_} || main::slurp($kept->{$_}) ne "kept $_\n"} keys %$kept;
+	};
+
+	subtest "terminate and the deploy cache" => sub {
+		plan tests => 5;
+
+		subtest "a refused terminate creates no deploy cache" => sub {
+			plan tests => 4;
+			$undeploy->();
+			rmtree($cache) if -d $cache;
+			my ($rc) = $terminate->(force => 0);
+			ok(defined($rc) && !$rc, "an undeployed environment is refused");
+			ok(!-d $cache, "and no deploy cache is left behind");
+
+			reset_exodus_data($env, reason => 'cache test deploy');
+			$terminate->();
+			rmtree($cache) if -d $cache;
+			($rc) = $terminate->(force => 0);
+			ok(defined($rc) && !$rc, "a terminated environment is refused");
+			ok(!-d $cache, "and no deploy cache is left behind");
+		};
+
+		subtest "a refused terminate leaves an interrupted deploy's cache as it was" => sub {
+			plan tests => 2;
+			$undeploy->();
+			my $kept = $interrupted_cache->();
+			my ($rc) = $terminate->(force => 0);
+			ok(defined($rc) && !$rc, "the terminate is refused");
+			ok($cache_kept->($kept), "and the cache still holds what the deploy left");
+			rmtree($cache);
+		};
+
+		subtest "a failed before-hook creates no deploy cache" => sub {
+			plan tests => 2;
+			reset_exodus_data($env, reason => 'cache test deploy');
+			rmtree($cache) if -d $cache;
+			$set_hook->(sh => "#!/bin/bash\necho 'not today' >&2\nexit 1\n");
+			my ($rc, $out, $err) = $terminate->();
+			$set_hook->(sh => undef);
+			ok(!$rc, "the terminate does not succeed");
+			ok(!-d $cache, "and no deploy cache is left behind");
+		};
+
+		subtest "a create-env dry run leaves an interrupted deploy's cache as it was" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'cache test deploy');
+			rmtree($cache) if -d $cache;
+			my $kept = $interrupted_cache->();
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-dry"}\n));
+			my %handed;
+			my ($rc, $out, $err) = $create_env_terminate->(\%handed, terminate => {dryrun => 1});
+			diag("terminate died: $err") unless $rc;
+			ok($rc, "the dry run succeeds");
+			ok($cache_kept->($kept), "and the cache still holds what the deploy left");
+			ok(-f $local_copy->('-state.json'), "and the local state copy is kept");
+			unlink $local_copy->('-state.json');
+			rmtree($cache);
+		};
+
+		subtest "a create-env dry run leaves no deploy cache when there was none" => sub {
+			plan tests => 2;
+			reset_exodus_data($env, reason => 'cache test deploy');
+			rmtree($cache) if -d $cache;
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-dry"}\n));
+			my %handed;
+			my ($rc, $out, $err) = $create_env_terminate->(\%handed, terminate => {dryrun => 1});
+			ok($rc, "the dry run succeeds");
+			ok(!-d $cache, "and no deploy cache is left behind");
+			unlink $local_copy->('-state.json');
 		};
 	};
 };
