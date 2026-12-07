@@ -154,7 +154,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 9;
+	plan tests => 10;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -700,37 +700,40 @@ EOF
 	# ------------------------------------------------------------------
 	# Subtest 6: every terminate attempt writes its record
 	# ------------------------------------------------------------------
+	# A bail inside the terminate is caught and handed back as the third
+	# value, so a test can read the error rather than lose the process.
+	my $terminate = sub {
+		my (%o) = @_;
+		my ($rc, $err);
+		my $out = combined_from {
+			local $ENV{GENESIS_NO_UTF8} = 1;
+			$rc = eval { $env->terminate(
+				force        => 1,
+				noprompt     => 1,
+				reason       => 'record test',
+				flags        => '--force --yes',
+				resources    => 0,
+				secrets      => 0,
+				user_secrets => 0,
+				credhub      => 0,
+				networking   => 0,
+				%o,
+			) };
+			$err = $@;
+		};
+		$env->deployments->reset;
+		delete $env->{deployment_state};
+		return ($rc, $out, $err);
+	};
+	my $cache = $env->top->path('.genesis/deploy-cache/'.$env->name);
+	my $newest = sub { ($env->deployments->all)[0] };
+	my $log_of = sub {
+		my ($record) = @_;
+		return (grep {$_ eq 'log'} $record->artifact_types) ? $record->artifact('log') : '';
+	};
+
 	subtest "terminate writes its record" => sub {
 		plan tests => 9;
-
-		my $terminate = sub {
-			my (%o) = @_;
-			my $rc;
-			my $out = combined_from {
-				local $ENV{GENESIS_NO_UTF8} = 1;
-				$rc = $env->terminate(
-					force        => 1,
-					noprompt     => 1,
-					reason       => 'record test',
-					flags        => '--force --yes',
-					resources    => 0,
-					secrets      => 0,
-					user_secrets => 0,
-					credhub      => 0,
-					networking   => 0,
-					%o,
-				);
-			};
-			$env->deployments->reset;
-			delete $env->{deployment_state};
-			return ($rc, $out);
-		};
-		my $cache = $env->top->path('.genesis/deploy-cache/'.$env->name);
-		my $newest = sub { ($env->deployments->all)[0] };
-		my $log_of = sub {
-			my ($record) = @_;
-			return (grep {$_ eq 'log'} $record->artifact_types) ? $record->artifact('log') : '';
-		};
 
 		subtest "director terminate writes a successful terminate record" => sub {
 			plan tests => 7;
@@ -946,6 +949,75 @@ EOS
 			local *Genesis::Env::_terminate_state_source = sub { $source };
 			$secrets_fail->();
 			ok($deleted, "delete-env is handed the manifest and state");
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 7: where a create-env terminate finds what delete-env needs
+	# ------------------------------------------------------------------
+	# A create-env terminate under a test double for delete-env, which
+	# notes what it was handed and removes the state file, as a full
+	# delete does unless %o says otherwise.
+	my $create_env_terminate = sub {
+		my ($handed, %o) = @_;
+		require Service::BOSH::CreateEnvProxy;
+		no warnings 'redefine';
+		local *Genesis::Env::use_create_env = sub { 1 };
+		# A create-env environment names its IaaS; this one has none to name.
+		local *Genesis::Env::iaas = sub { 'vsphere' };
+		local $env->{__bosh};
+		local *Service::BOSH::CreateEnvProxy::delete_env = sub {
+			my ($self, $manifest, %d) = @_;
+			$handed->{manifest} = -f $manifest ? main::slurp($manifest) : undef;
+			$handed->{state} = -f $d{state} ? main::slurp($d{state}) : undef;
+			$handed->{store} = $d{store} && -f $d{store} ? main::slurp($d{store}) : undef;
+			$handed->{calls}++;
+			my $rc = $o{delete_rc} // 0;
+			if ($rc) {
+				main::put_file($d{state}, $o{left_state}) if defined $o{left_state};
+			} else {
+				unlink $d{state};
+			}
+			return ($rc ? "Deleting deployment... failed" : "Deleting deployment... Finished", $rc, undef);
+		};
+		return $terminate->(%{$o{terminate} // {}});
+	};
+	my $local_copy = sub { $env->path('.genesis/manifests/'.$env->name.$_[0]) };
+
+	subtest "create-env terminate state sources" => sub {
+		plan tests => 2;
+
+		subtest "repository mode hands delete-env the local state and store" => sub {
+			plan tests => 5;
+			reset_exodus_data($env, reason => 'record test deploy');
+			reset_secrets($env);
+			$env->top->config->set('manifest_store', 'repository');
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-repo"}\n));
+			put_file($local_copy->('-store.yml'), "store: repo\n");
+			my %handed;
+			my ($rc, $out, $err) = $create_env_terminate->(\%handed);
+			diag("terminate died: $err") unless $rc;
+			$env->top->config->set('manifest_store', 'hybrid');
+			ok($rc, "the terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-repo"}\n), "delete-env is handed the local state");
+			is($handed{store}, "store: repo\n", "and the local store");
+			ok(defined $handed{manifest}, "and a regenerated manifest");
+			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
+			unlink $local_copy->('-store.yml');
+		};
+
+		subtest "the local fallback finds the state when no record carries one" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'record test deploy');
+			reset_secrets($env);
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-local"}\n));
+			my %handed;
+			my ($rc) = $create_env_terminate->(\%handed);
+			ok($rc, "the terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-local"}\n), "delete-env is handed the local state");
+			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
 		};
 	};
 };
