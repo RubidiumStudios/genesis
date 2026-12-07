@@ -5745,10 +5745,12 @@ sub _recovered_create_env_state {
 	# newest one.
 	return {} if $self->manifest_store eq 'repository';
 
-	# A successful terminate destroyed what any older state describes, so the
-	# first deploy after it starts fresh.
+	# A terminate that deleted the deployment destroyed what any older state
+	# describes, so the first deploy after it starts fresh.  A delete-env
+	# that failed partway rewrote the state as it went, as a failed
+	# create-env does, so its state is recovered in the same way.
 	my $deployment = $self->deployments->latest(
-		action => 'deploy', artifacts => ['state'], since_terminate => 1
+		artifacts => ['state'], since_terminate => 1
 	);
 	return {} unless $deployment && !$deployment->succeeded;
 
@@ -5760,11 +5762,12 @@ sub _recovered_create_env_state {
 	my $extracted = $deployment->extract_artifacts_to($recovery_path, @wanted);
 
 	notice(
-		"Recovering the state file from the failed deployment of %s.\n\n".
-		"#C{bosh create-env} updates the state file as it goes, so that file, ".
+		"Recovering the state file from the failed %s of %s.\n\n".
+		"#C{bosh %s} updates the state file as it goes, so that file, ".
 		"and not the one from the last successful deployment, is the accurate ".
 		"record of what is currently deployed.",
-		$deployment->timestamp
+		$deployment->action eq 'terminate' ? ('termination', $deployment->timestamp, 'delete-env')
+		                                   : ('deployment', $deployment->timestamp, 'create-env')
 	);
 
 	return {
@@ -6616,7 +6619,9 @@ sub terminate {
 		return 0 unless $force;
 
 	} elsif ($deployment_state eq 'terminated') {
-		my $last_deployment = $self->deployments->latest_successful;
+		# The terminate that settled it, which can be a failed one whose
+		# delete step went through.
+		my $last_deployment = $self->deployments->latest;
 		my ($date, $time) = $last_deployment->completed(EXODUS_TIME_FORMAT) =~ m{^(\d{4}-\d{2}-\d{2}).(\d{2}:\d{2}:\d{2})};
 		# FIXME: Parse with Time::Piece, then present in local time
 
@@ -6808,6 +6813,7 @@ sub terminate {
 		}
 		$self->deployment_cache_cleanup;
 		$ok = ($rc == 0);
+		$audit_data{delete_rc} = $rc unless $dryrun;
 		$results->{delete_env} = {
 			msg => $out,
 			rc  => $rc
@@ -6816,6 +6822,7 @@ sub terminate {
 		$self->notify("deleting deployment...");
 		my ($out, $rc) = $self->bosh->delete_deployment(%opts);
 		$ok = ($rc == 0);
+		$audit_data{delete_rc} = $rc unless $dryrun;
 		$results->{delete_deployment} = {
 			msg => $out,
 			rc => $rc
@@ -7096,6 +7103,7 @@ sub terminate {
 			flags     => $term_flags,
 			started   => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
 			artifacts => $artifacts,
+			delete_rc => $audit_data{delete_rc},
 			quiet     => 1,
 			($secrets_left ? (error => sprintf(
 				"The deployment was deleted, but its %s secrets were not all removed; ".

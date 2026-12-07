@@ -221,7 +221,9 @@ B<Examples:>
   my $deployment = $mgr->latest(%options);
 
 Returns the most recent deployment audit that matches the given criteria,
-scanning from newest to oldest. By default, failed deployments are skipped.
+scanning from newest to oldest. By default, failed deployments are skipped,
+apart from a failed terminate whose delete step exited 0, which is returned
+because what it records is that nothing is deployed any more.
 
 B<Parameters:>
 
@@ -258,14 +260,17 @@ this without moving those callers to C<include_failed =E<gt> 1> explicitly.
 
 =item C<since_terminate>
 
-If true, the newest-first scan stops at the first successful terminate, so no
-record older than it is returned. A successful terminate destroyed what every
-older record describes, and a create-env deploy or terminate that adopted an
-older state file would hand bosh a VM and disk that no longer exist. A failed
-terminate is not a boundary, because it may have left the environment partly
-deployed. The option composes with the other filters, so
+If true, the newest-first scan stops at the first terminate that deleted the
+deployment, so no record older than it is returned. That is a successful or
+C<post-failed> terminate, or a failed one whose delete step exited 0, as
+C<Genesis::Env::Deployment::deleted_deployment> decides. Such a terminate
+destroyed what every older record describes, and a create-env deploy or
+terminate that adopted an older state file would hand bosh a VM and disk that
+no longer exist. A terminate whose delete failed is not a boundary, because
+it may have left the environment partly deployed. The option composes with
+the other filters, so
 C<latest(artifacts =E<gt> ['state'], since_terminate =E<gt> 1)> is the newest
-record carrying a state file since the last successful terminate.
+record carrying a state file since the last such terminate.
 
 =back
 
@@ -321,17 +326,20 @@ B<Examples:>
 
   my $state = $mgr->current_state();
 
-Determines the current deployment state of the environment by examining the
-most recent successful deployment.
+Determines the current deployment state of the environment from the newest
+record that settles it.
 
-The method first calls C<find()> (which returns only successful deployments).
-If none are found, it checks for legacy exodus data: if any exodus keys exist
-the environment is considered C<'deployed'>. If there are no successful audit
-records and no exodus data the environment is C<'undeployed'>.
+The records are read newest first.  A terminate that deleted the deployment,
+as C<Genesis::Env::Deployment::deleted_deployment> decides, makes the state
+C<'terminated'>.  That covers a successful or C<post-failed> terminate, and a
+failed one whose delete step exited 0, because the deployment is gone however
+the steps after the delete ended.  A successful deploy makes it
+C<'deployed'>.  Every other record, such as a failed deploy or a terminate
+whose delete failed, is passed over.
 
-When successful deployments do exist, the first (newest) deployment's action
-determines the result: C<'deployed'> for C<'deploy'>, or C<'terminated'> for
-C<'terminate'>.
+When no record settles it, the method checks for legacy exodus data: if any
+exodus keys exist the environment is considered C<'deployed'>, and otherwise
+it is C<'undeployed'>.
 
 A deployment history that cannot be read raises instead of reporting
 C<'undeployed'>, because C<_all> dies on an unreadable history. An outage

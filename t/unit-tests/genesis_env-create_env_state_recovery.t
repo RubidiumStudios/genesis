@@ -53,6 +53,7 @@ sub make_record {
 			user => {shell => '/bin/bash'},
 			kit => {id => 'test/1.0', name => 'test', version => '1.0', is_dev => 0, features => []},
 			manifest => {type => 'bosh', sha2 => 'abc123'},
+			%{$opts{data} // {}},
 		},
 		artifacts => (keys %artifacts)
 			? {format => 'local-file-hash', data => \%artifacts}
@@ -284,6 +285,83 @@ subtest '_terminate_state_source picks what delete-env is handed' => sub {
 
 	local *Genesis::Env::deployments = sub {make_manager()};
 	is($env->_terminate_state_source, undef, 'no history means no source');
+};
+
+# ===========================================================================
+# A terminate whose delete step exited 0 removed the deployment even when a
+# later step failed and the record says so, so it ends the history that
+# state lookups may read, and the environment reads as terminated.
+subtest 'a failed terminate whose delete went through is a boundary' => sub {
+	plan tests => 9;
+
+	my $deployed = make_record(
+		timestamp => '20260501120000',
+		artifacts => {state => '{"current_vm_cid":"vm-gone"}', manifest => "---\nname: d\n"},
+	);
+	my $deleted = make_record(
+		timestamp => '20260501130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 0},
+		artifacts => {manifest => "---\nname: d\n", vars => "x: 1\n"},
+	);
+	my $not_deleted = make_record(
+		timestamp => '20260501130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 1},
+		artifacts => {state => '{"disks":["disk-left"]}', manifest => "---\nname: d\n"},
+	);
+
+	ok($deleted->deleted_deployment, 'a terminate whose delete exited 0 deleted the deployment');
+	ok(!$not_deleted->deleted_deployment, 'one whose delete failed did not');
+	ok(!$deployed->deleted_deployment, 'and a deploy never does');
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-boundary"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+	no warnings qw/redefine once/;
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::deployments = sub {make_manager($deleted, $deployed)};
+
+	is($env->_terminate_state_source, undef,
+		'the next terminate is handed no state from before the delete');
+	is_deeply($env->_recovered_create_env_state, {},
+		'and the next deploy recovers none');
+
+	my $mgr = make_manager($deleted, $deployed);
+	is($mgr->latest->timestamp, '20260501130000',
+		'latest() is the terminate, so last_deployed_manifest finds nothing deployed');
+	is($mgr->current_state, 'terminated', 'the environment reads as terminated');
+
+	is(make_manager($not_deleted, $deployed)->current_state, 'deployed',
+		'a failed delete leaves it reading as deployed');
+	is(make_manager($not_deleted, $deployed)->latest->timestamp, '20260501120000',
+		'and latest() passes over it to the deploy');
+};
+
+# ===========================================================================
+# A delete-env that failed partway rewrote the state file, so the next
+# deploy builds on that state rather than on the one from before it.
+subtest "_recovered_create_env_state recovers a failed terminate's state" => sub {
+	plan tests => 3;
+
+	my $deployed = make_record(
+		timestamp => '20260601120000',
+		artifacts => {state => '{"current_vm_cid":"vm-deployed"}', manifest => "---\nname: d\n"},
+	);
+	my $partial = make_record(
+		timestamp => '20260601130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 1},
+		artifacts => {state => '{"disks":["disk-left"]}', store => "store: s\n", manifest => "---\nname: d\n"},
+	);
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-partial"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+	no warnings qw/redefine once/;
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::deployments = sub {make_manager($partial, $deployed)};
+
+	my $recovered = $env->_recovered_create_env_state;
+	is(slurp($recovered->{state}), '{"disks":["disk-left"]}',
+		'the state the failed delete-env left is recovered');
+	is(slurp($recovered->{store}), "store: s\n", 'with its store');
+	is($recovered->{timestamp}, '20260601130000', 'from the terminate that wrote it');
 };
 
 # ===========================================================================

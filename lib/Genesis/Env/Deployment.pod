@@ -432,6 +432,28 @@ successful if its result is either C<'success'> or C<'post-failed'>.
 
 B<Returns:> True if the result is C<'success'> or C<'post-failed'>, false otherwise.
 
+=head2 deleted_deployment()
+
+Returns true when this record is a terminate whose delete step went through,
+so the deployment it describes no longer exists.
+
+That is a successful or C<post-failed> terminate, or a failed terminate whose
+C<delete_rc> field is C<0>.  A terminate records the exit code of C<bosh
+delete-env> or C<bosh delete-deployment> as C<delete_rc>, and a failed result
+with a zero exit code means a step after the delete failed.  A deploy record,
+a terminate that never reached its delete, and a terminate whose delete
+failed all return false.
+
+C<Genesis::Env::DeploymentManager> uses it for the C<since_terminate>
+boundary of C<latest()> and for C<current_state()>.
+
+B<Returns:> C<1> or C<0>.
+
+B<Examples:>
+
+    print "gone\n" if $record->deleted_deployment;
+    # prints gone for a terminate whose delete exited 0
+
 =head2 has_error()
 
 Returns true if the deployment has an error message stored.

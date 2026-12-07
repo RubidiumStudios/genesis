@@ -318,6 +318,20 @@ sub succeeded {
 }
 
 # }}}
+# deleted_deployment - true for a terminate whose delete step went through {{{
+#
+# A successful or post-failed terminate deleted the deployment, and so did a
+# failed one whose delete step exited 0, because the step that failed came
+# after the delete.  A terminate records that exit code as delete_rc.
+sub deleted_deployment {
+	my ($self) = @_;
+	return 0 unless ($self->{data}{action} // '') eq 'terminate';
+	return 1 if $self->succeeded;
+	my $rc = $self->{data}{delete_rc};
+	return (defined($rc) && "$rc" eq '0') ? 1 : 0;
+}
+
+# }}}
 # started - Return the started timestamp, optionally formatted {{{
 sub started {
 	my ($self, $strf_format) = @_;

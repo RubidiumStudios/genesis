@@ -736,7 +736,7 @@ EOF
 		plan tests => 9;
 
 		subtest "director terminate writes a successful terminate record" => sub {
-			plan tests => 7;
+			plan tests => 8;
 			reset_exodus_data($env, reason => 'record test deploy');
 			my ($rc) = $terminate->();
 			ok($rc, "the terminate succeeds");
@@ -748,6 +748,7 @@ EOF
 			ok(!(grep {$_ eq 'state'} @types), "and no state, since a director env has none");
 			like($log_of->($record), qr/^bosh exit code: 0$/m, "the log ends with the bosh exit code");
 			like($log_of->($record), qr/^Outcome: Termination succeeded\.$/m, "and the outcome");
+			is($record->lookup('delete_rc'), 0, "the record keeps the delete's exit code");
 		};
 
 		subtest "director terminate leaves no deploy cache" => sub {
@@ -759,7 +760,7 @@ EOF
 		};
 
 		subtest "a failed delete-deployment writes a failed record and returns false" => sub {
-			plan tests => 9;
+			plan tests => 10;
 			reset_exodus_data($env, reason => 'record test deploy');
 			my $count = scalar(deployment_lookup($env));
 			my $failing = workdir.'/failing-bosh';
@@ -786,6 +787,7 @@ EOS
 			unlike($record->error, qr/HASH\(0x/, "not a hash reference");
 			like($log_of->($record), qr/^bosh exit code: 1$/m, "the log archives the failed delete");
 			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
+			is($record->lookup('delete_rc'), 1, "the record keeps the delete's exit code");
 		};
 
 		subtest "terminate on a no-hook director env records its refusal" => sub {
