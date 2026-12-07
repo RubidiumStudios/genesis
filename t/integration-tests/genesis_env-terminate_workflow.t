@@ -155,7 +155,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 13;
+	plan tests => 14;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -1320,6 +1320,141 @@ EOH
 			ok($rc, "the forced terminate succeeds");
 			is($handed{state}, qq({"current_vm_cid":"vm-again"}\n), "and delete-env is handed the state left");
 			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 11: a terminate whose record cannot be written
+	# ------------------------------------------------------------------
+	my $pending_dir = $env->top->path('.genesis/pending-terminate/'.$env->name);
+	my $mode_of = sub { sprintf('%04o', (stat($_[0]))[2] & 07777) };
+	# A record write that fails, as a vault that has gone away makes it.
+	my $unwritable = sub {
+		my ($code) = @_;
+		no warnings 'redefine';
+		local *Genesis::Env::Deployment::commit = sub { die "the vault has gone away\n" };
+		return $code->();
+	};
+	my $deployed_create_env = sub {
+		reset_exodus_data($env, reason => 'pending test deploy');
+		reset_secrets($env);
+		rmtree($pending_dir) if -d $pending_dir;
+		mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+		put_file($local_copy->('-state.json'), $_[0]);
+		sleep 1; # Records are keyed by the second they are written in.
+	};
+
+	subtest "a terminate whose record cannot be written" => sub {
+		plan tests => 5;
+
+		subtest "a delete that went through is recorded by the next terminate, without deleting again" => sub {
+			plan tests => 22;
+			$deployed_create_env->(qq({"current_vm_cid":"vm-pending"}\n));
+			my $count = scalar(deployment_lookup($env));
+			my %handed;
+			my ($rc, $out, $err) = $unwritable->(sub { $create_env_terminate->(\%handed) });
+			ok(!defined($rc), "the terminate stops");
+			like("$err", qr/could not\s+record the termination/, "its error says the record was not written");
+			like("$err", qr/kept the outcome/, "and that the outcome was kept");
+			like("$err", qr/run genesis termination-test terminate again/, "and gives a plain terminate as the remedy");
+			unlike("$err", qr/--force/, "which needs no --force");
+			is(scalar(deployment_lookup($env)), $count, "no record is written");
+			ok(-f "$pending_dir/record.json", "the outcome is kept");
+			is($mode_of->($pending_dir), '0700', "where only the owner can read it");
+			ok(!(grep {$mode_of->($_) ne '0600'} glob("$pending_dir/*")), "and every file kept is the owner's alone");
+
+			($rc) = $terminate->(dryrun => 1);
+			ok($rc, "a dry run says what would be recorded");
+			ok(-f "$pending_dir/record.json" && scalar(deployment_lookup($env)) == $count, "and records nothing");
+
+			unlink $hook_ran;
+			$set_hook->(sh => $noting_hook);
+			($rc, $out, $err) = $create_env_terminate->(\%handed);
+			$set_hook->(sh => undef);
+			diag("terminate died: $err") if $err;
+			ok($rc, "the next terminate succeeds");
+			is($handed{calls}, 1, "without calling delete-env again");
+			ok(!-f $hook_ran, "or running any hook");
+			is(scalar(deployment_lookup($env)), $count + 1, "it writes the record");
+			my $record = $newest->();
+			is($record->action, 'terminate', "the newest record is the terminate");
+			ok($record->succeeded, "and it succeeded");
+			is($record->lookup('delete_rc'), 0, "with the delete's exit code");
+			ok((grep {$_ eq 'log'} $record->artifact_types), "and the log it was to archive");
+			ok(!-d $pending_dir, "what was kept is removed");
+			is($env->deployment_state, 'terminated', "the environment reads as terminated");
+			ok(!-f $local_copy->('-state.json'), "and the local state copy is removed");
+		};
+
+		subtest "a failed delete-env is recorded with what it left, and the next terminate uses it" => sub {
+			plan tests => 8;
+			$deployed_create_env->(qq({"current_vm_cid":"vm-before"}\n));
+			$env->top->config->set('manifest_store', 'hybrid');
+			my $count = scalar(deployment_lookup($env));
+			my %handed;
+			my ($rc, $out, $err) = $unwritable->(sub {
+				$create_env_terminate->(\%handed,
+					delete_rc => 1, left_state => qq({"current_vm_cid":"vm-partial"}\n))
+			});
+			ok(!defined($rc), "the terminate stops");
+			like("$err", qr/could not record the failed\s+attempt/, "its error says the record was not written");
+			ok(-f "$pending_dir/record.json", "the outcome is kept");
+			is(scalar(deployment_lookup($env)), $count, "no record is written");
+
+			sleep 1;
+			%handed = ();
+			($rc, $out, $err) = $create_env_terminate->(\%handed);
+			diag("terminate died: $err") if $err;
+			ok($rc, "the next terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-partial"}\n), "and hands delete-env what the failed one left");
+			is(scalar(deployment_lookup($env)), $count + 2, "after writing the failed record, and then its own");
+			ok(!-d $pending_dir, "what was kept is removed");
+		};
+
+		subtest "a deploy records a kept terminate first" => sub {
+			plan tests => 4;
+			$deployed_create_env->(qq({"current_vm_cid":"vm-deploy"}\n));
+			my $count = scalar(deployment_lookup($env));
+			my %handed;
+			$unwritable->(sub { $create_env_terminate->(\%handed) });
+			ok(-f "$pending_dir/record.json", "the outcome is kept");
+			no warnings 'redefine';
+			local *Genesis::Env::_pre_deploy = sub { 0 };
+			quietly { $env->deploy(reason => 'pending test') };
+			$env->deployments->reset;
+			is(scalar(deployment_lookup($env)), $count + 1, "the deploy writes the terminate's record");
+			ok(!-d $pending_dir, "and removes what was kept");
+			is($env->deployment_state, 'terminated', "so the history reads as terminated");
+			$env->deployment_cache_cleanup;
+		};
+
+		subtest "a dry-run deploy refuses while a terminate is kept" => sub {
+			plan tests => 3;
+			$deployed_create_env->(qq({"current_vm_cid":"vm-dry"}\n));
+			my $count = scalar(deployment_lookup($env));
+			my %handed;
+			$unwritable->(sub { $create_env_terminate->(\%handed) });
+			throws_ok {
+				quietly { $env->deploy(reason => 'pending test', 'dry-run' => 1) };
+			} qr/Cannot dry-run a deploy of termination-test until that termination is recorded/,
+				"the dry run refuses";
+			ok(-f "$pending_dir/record.json", "what was kept stays");
+			is(scalar(deployment_lookup($env)), $count, "and nothing is recorded");
+			rmtree($pending_dir);
+		};
+
+		subtest "with nothing kept, the remedy for a hook kit says --force" => sub {
+			plan tests => 2;
+			reset_exodus_data($env, reason => 'pending test deploy');
+			rmtree($env->top->path('.genesis/pending-terminate'));
+			# A file where the directory goes, so nothing can be kept.
+			put_file($env->top->path('.genesis/pending-terminate'), "in the way\n");
+			$set_hook->(sh => $noting_hook);
+			my ($rc, $out, $err) = $unwritable->(sub { $terminate->() });
+			$set_hook->(sh => undef);
+			unlink $env->top->path('.genesis/pending-terminate');
+			like($out, qr/could not keep the outcome/, "the terminate warns that nothing was kept");
+			like("$err", qr/run genesis termination-test terminate --force again/, "and the remedy says --force");
 		};
 	};
 };

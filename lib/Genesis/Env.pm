@@ -5347,6 +5347,22 @@ sub deploy {
 	}
 	$opts{reason} //= 'unknown';
 
+	# A terminate whose record was never written kept its outcome, and that
+	# record is written first, so this deploy reads the history as it is and
+	# never hands bosh create-env the state from before that terminate.  A
+	# dry run writes nothing, so it cannot go on without it.
+	if (my $pending = $self->_pending_terminate) {
+		if ($opts{'dry-run'}) {
+			$self->_record_pending_terminate($pending, dryrun => 1);
+			bail(
+				"Cannot dry-run a deploy of #C{%s} until that termination is recorded; run ".
+				"#C{genesis %s terminate} or a deploy that is not a dry run to record it.",
+				$self->name, $self->name
+			);
+		}
+		$self->_record_pending_terminate($pending);
+	}
+
 	# TODO: Support the --resume option to resume a deployment
 	$self->deployment_cache_setup;
 
@@ -6353,11 +6369,16 @@ sub _stop_exodus_unread {
 		"%s\n\n".
 		"The termination of #C{%s} %s, but its exodus record at #C{%s} was not ".
 		"updated to say so.  $unwritten%s\n\n".
-		"Once the vault can be read, run the terminate again so the record is ".
-		"brought up to date.",
+		"Once the vault can be read, run the terminate again, as #C{%s}, so the ".
+		"record is brought up to date.%s",
 		$why, $self->name, $went_through ? 'went through' : 'did not complete',
 		$self->exodus_base,
-		$went_through ? '  Until it is updated, the record still reads as a deployment that exists.' : ''
+		$went_through ? '  Until it is updated, the record still reads as a deployment that exists.' : '',
+		$self->_terminate_rerun_command,
+		-f $self->_pending_terminate_dir.'/record.json'
+			? sprintf("  It writes the record from what was kept in #C{%s} before it does anything else.",
+				humanize_path($self->_pending_terminate_dir))
+			: ''
 	) if $action eq 'terminate';
 
 	bail({exitcode => UNAVAILABLE},
@@ -6552,20 +6573,18 @@ sub update_deployment_exodus {
 		# BOSH has already deleted the deployment by the time we get here,
 		# and until the record exists the history still reads as deployed.
 		# Whether the exodus data went first depends on which write failed,
-		# so the operator is told which.  A second terminate is let through
-		# in this state, and it writes the record.
+		# so the operator is told which.  The terminate kept its outcome
+		# before this write, and the remedy says how the next terminate
+		# writes the record from it.
 		my $exodus_left = !$is_stored ? ''
-			: sprintf("The exodus data at #C{%%s} %s.  ", $replaced ? 'was removed' : 'is still present');
+			: sprintf("The exodus data at #C{%s} %s.  ", $self->exodus_base, $replaced ? 'was removed' : 'is still present');
 		bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($failed),
 			"The BOSH deployment for #C{%s} has been deleted, but Genesis could ".
-			"not record the termination in Vault:%s\n\n".
-			$exodus_left.
-			"Until the record exists, Genesis treats #C{%s} as deployed.  Fix the ".
-			"Vault error above, then run #C{genesis %s terminate} again.",
+			"not record the termination in Vault:%s\n\n%s%s",
 			$self->{name},
 			join("\n[[  - >>", '', @errors),
-			($is_stored ? $self->exodus_base : ()),
-			$self->{name}, $self->{name}
+			$exodus_left,
+			$self->_unrecorded_terminate_remedy
 		);
 	} elsif (@errors) {
 		# BOSH has already deployed by the time we get here, so a vault that
@@ -6584,6 +6603,205 @@ sub update_deployment_exodus {
 	}
 
 	info(" #G{done.}%s", pretty_duration(gettimeofday - $started)) if $notify;
+	return 1;
+}
+
+# }}}
+# _pending_terminate_dir - where a terminate keeps its outcome until its record is written {{{
+sub _pending_terminate_dir {
+	my ($self) = @_;
+	return $self->top->path('.genesis/pending-terminate/'.$self->name);
+}
+
+# }}}
+# _keep_pending_terminate - keep a terminate's outcome until its record is written {{{
+#
+# A terminate's record is written to the vault after the delete, and when
+# that write fails, the work path goes with the process, and with it the
+# files the record was to archive, among them the only account of what a
+# partial delete-env left.  So the outcome, and those files, are kept here
+# first, in a directory only the owner can read, because the manifest, vars,
+# and state hold credentials.  The next terminate or deploy writes the record
+# from them before it does anything else.  A keep that fails is warned of,
+# and the terminate goes on, because the delete has already happened.
+sub _keep_pending_terminate {
+	my ($self, $record, $files) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	my $mask = umask(077);
+	my $kept = eval {
+		mkdir_or_fail($dir, 0700);
+		my %artifacts;
+		for my $type (sort keys %{$files // {}}) {
+			my $from = $files->{$type};
+			next unless defined($from) && -f $from;
+			my $to = "$dir/".basename($from);
+			copy_or_fail($from, $to) unless $from eq $to;
+			chmod(0600, $to);
+			$artifacts{$type} = basename($to);
+		}
+		my $json = JSON::PP->new->canonical->encode({%$record, artifacts => \%artifacts});
+		mkfile_or_fail("$dir/record.json.new", 0600, $json);
+		rename("$dir/record.json.new", "$dir/record.json")
+			or die "Could not rename $dir/record.json.new: $!\n";
+		1;
+	};
+	my $error = $@;
+	umask($mask);
+	warning(
+		"\nGenesis could not keep the outcome of this termination in #C{%s} until its ".
+		"record is written: %s",
+		humanize_path($dir), _error_text($error)
+	) unless $kept;
+	return $kept ? $dir : undef;
+}
+
+# }}}
+# _pending_terminate - the outcome a terminate kept because its record was not written {{{
+sub _pending_terminate {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	return undef unless -f "$dir/record.json";
+	my $pending = eval { decode_json(slurp("$dir/record.json")) };
+	bail(
+		"The outcome of an earlier termination of #C{%s}, kept in #C{%s} because its ".
+		"record was never written, cannot be read.\n\n".
+		"Look at what is there, record what it describes by hand if it is needed, and ".
+		"then remove the directory to go on.",
+		$self->name, humanize_path($dir)
+	) unless ref($pending) eq 'HASH' && $pending->{timestamp};
+	my $artifacts = $pending->{artifacts} // {};
+	$pending->{artifacts} = {
+		map {($_ => "$dir/$artifacts->{$_}")} grep {-f "$dir/$artifacts->{$_}"} keys %$artifacts
+	};
+	return $pending;
+}
+
+# }}}
+# _clear_pending_terminate - remove a kept terminate outcome once its record is written {{{
+sub _clear_pending_terminate {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	rmtree($dir) if -d $dir;
+	return 1;
+}
+
+# }}}
+# _unrecorded_terminate_remedy - what to do when a terminate's record could not be written {{{
+#
+# With the outcome kept, a plain terminate writes the record before it does
+# anything else, so it neither runs the kit's hooks against a deployment
+# that is gone nor hands bosh the state from before.  Without it, a rerun
+# goes through the whole terminate again, and a kit's terminate hook can
+# refuse a deployment that is gone unless --force is given.
+sub _unrecorded_terminate_remedy {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	return sprintf(
+		"Genesis kept the outcome, and the files the record was to archive, in #C{%s}.  ".
+		"Fix the Vault error above, then run #C{%s} again.  It writes the record ".
+		"from what was kept before it does anything else, so it neither runs the ".
+		"kit's hooks again nor hands #C{bosh} the state from before this ".
+		"termination.  A #C{genesis %s deploy} writes the record first as well.",
+		humanize_path($dir), $self->_terminate_rerun_command, $self->name
+	) if -f "$dir/record.json";
+	return sprintf(
+		"Until the record exists, Genesis treats #C{%s} as deployed.  Fix the Vault ".
+		"error above, then run #C{%s} again.",
+		$self->name, $self->_terminate_rerun_command
+	);
+}
+
+# }}}
+# _terminate_rerun_command - the command that finishes a terminate whose record was not written {{{
+sub _terminate_rerun_command {
+	my ($self) = @_;
+	my $force = !-f $self->_pending_terminate_dir.'/record.json'
+		&& !$self->use_create_env && $self->has_hook('terminate');
+	return sprintf('genesis %s terminate%s', $self->name, $force ? ' --force' : '');
+}
+
+# }}}
+# _record_pending_terminate - write the record a terminate kept because it could not {{{
+#
+# The record is written as the terminate meant to write it, under the
+# timestamp it chose, so running this again after a write that did go
+# through finds that record and writes no second one.  A terminate that
+# deleted the deployment also has its exodus data cleared and its local
+# state copy removed, as the terminate would have done.  A dry run only says
+# what would be recorded.  Returns whether that terminate deleted the
+# deployment.
+sub _record_pending_terminate {
+	my ($self, $pending, %opts) = @_;
+	my $deleted = defined($pending->{delete_rc}) && "$pending->{delete_rc}" eq '0';
+	my $what = $deleted ? 'deleted the deployment' : 'did not delete all of the deployment';
+	my $dir = humanize_path($self->_pending_terminate_dir);
+
+	if ($opts{dryrun}) {
+		dryrun(
+			"\nA termination of #C{%s} at %s %s, but its record was never written.  A ".
+			"terminate or deploy that is not a dry run writes it, from what was kept in ".
+			"#C{%s}, before it does anything else.",
+			$self->name, $pending->{timestamp}, $what, $dir
+		);
+		return $deleted;
+	}
+
+	$self->notify(
+		"recording the termination at %s, which %s, from what was kept in #C{%s}...",
+		$pending->{timestamp}, $what, $dir
+	);
+	$self->deployments->reset;
+	my $recorded = $self->deployments->at($pending->{timestamp});
+	my %record = (
+		reason    => $pending->{reason} // 'unknown',
+		flags     => $pending->{flags} // '',
+		started   => $pending->{started},
+		timestamp => $pending->{timestamp},
+		artifacts => $pending->{artifacts},
+		delete_rc => $pending->{delete_rc},
+		(defined($pending->{error}) ? (error => $pending->{error}) : ()),
+	);
+	if ($deleted) {
+		if ($self->manifest_store !~ /^(?:exodus|hybrid)$/) {
+			$self->vault->authenticate->clear($self->exodus_base);
+		} elsif ($recorded) {
+			# The record went in, so only the exodus data can be left.
+			$self->vault->authenticate->clear($self->exodus_base);
+		} else {
+			$self->vault->authenticate;
+			$self->update_deployment_exodus(
+				'terminate' => $pending->{result} // Genesis::Env::Deployment::action_post_failed,
+				%record,
+				quiet => 1,
+			);
+		}
+		$self->_remove_local_copies;
+	} elsif (!$recorded) {
+		$self->_create_deployment_audit_log(
+			'terminate' => Genesis::Env::Deployment::action_failed,
+			%record,
+		);
+	}
+	$self->_clear_pending_terminate;
+	$self->deployments->reset;
+	warning("\nThat termination did not finish: %s", $pending->{error})
+		if $deleted && ($pending->{result} // '') ne Genesis::Env::Deployment::action_succeeded && $pending->{error};
+	return $deleted;
+}
+
+# }}}
+# _remove_local_copies - remove a terminated environment's local deployment copies {{{
+#
+# A local state copy is removed whatever the store, because the next deploy
+# would adopt a stray one as the state of what is deployed.  The other local
+# copies are removed unless the store is exodus.
+sub _remove_local_copies {
+	my ($self) = @_;
+	my $local = ".genesis/manifests/".$self->name;
+	unlink $_ for grep {-f $_} map {$self->path($local.$_)} (
+		'-state.yml', '-state.json',
+		$self->manifest_store ne 'exodus' ? ('.yml', '.vars', '-store.yml') : ()
+	);
 	return 1;
 }
 
@@ -6623,6 +6841,15 @@ sub terminate {
 	#if ($full_reset && !$clean_up{secrets} && !$clean_up{user_secrets}) {
 	#	bail("Cannot perform a full reset and keep any secrets at the same time.");
 	#}
+
+	# An earlier terminate whose record was never written kept its outcome,
+	# and that record is written before anything else, so this one reads the
+	# history as it is.  When the earlier one deleted the deployment, there
+	# is nothing left to do.  When it did not, this one goes on from the
+	# files it left, which are in the record now.
+	if (my $pending = $self->_pending_terminate) {
+		return 1 if $self->_record_pending_terminate($pending, dryrun => $dryrun);
+	}
 
 	my $ok = undef;
 
@@ -6920,6 +7147,26 @@ sub terminate {
 	# timestamp is fixed now, so every message can name the record it means.
 	my $deleted = !$dryrun && defined($audit_data{delete_rc}) && $audit_data{delete_rc} == 0;
 	$audit_data{timestamp} = Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT) unless $dryrun;
+
+	# What the record will say is kept outside the work path until it is
+	# written, first as it stands now, and then as it finally is just before
+	# the write, so a write that fails, or a terminate that stops on its
+	# way, leaves the next terminate or deploy what it needs to write it.
+	my $keep = sub {
+		my ($result, $error, $files) = @_;
+		return $self->_keep_pending_terminate({
+			(map {($_ => $audit_data{$_})} qw/started flags reason delete_rc timestamp/),
+			result => $result,
+			(defined($error) ? (error => $error) : ()),
+		}, $files);
+	};
+	$keep->(
+		$deleted ? Genesis::Env::Deployment::action_post_failed : Genesis::Env::Deployment::action_failed,
+		$deleted
+			? "The deployment was deleted, but the terminate stopped before it finished, so its clean-up may not have run."
+			: "The delete did not finish, and the terminate stopped before its record was written.",
+		$staged
+	) unless $dryrun;
 	my $read_log = $dryrun ? '' : sprintf(
 		"genesis %s info %s --print-artifact log", $self->name, $audit_data{timestamp}
 	);
@@ -7006,12 +7253,22 @@ sub terminate {
 			"\nThe output of the delete could not be archived: %s\n", _error_text($log_error)
 		) if $log_error;
 
-		$self->_create_deployment_audit_log(
+		$keep->(Genesis::Env::Deployment::action_failed, $error_message, $artifacts);
+		eval { $self->_create_deployment_audit_log(
 			'terminate' => Genesis::Env::Deployment::action_failed,
 			%audit_data,
 			artifacts => $artifacts,
 			error     => $error_message,
-		);
+		); 1 } or do {
+			my $record_failure = $@;
+			error("\n%s", $error_message =~ s/\s+\z//r);
+			bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($record_failure),
+				"The termination of #C{%s} failed, and Genesis could not record the failed ".
+				"attempt either: %s\n\n%s",
+				$self->name, _error_text($record_failure), $self->_unrecorded_terminate_remedy
+			);
+		};
+		$self->_clear_pending_terminate;
 		error("\n%s", $error_message =~ s/\s+\z//r);
 		die $hook_error if $hook_error;
 		return 0;
@@ -7219,17 +7476,18 @@ sub terminate {
 	#if ($full_reset) {
 	#	$self->vault->authenticate->clear($self->exodus_base, 1);
 	#} els ...
+	my $result = $record_error ? Genesis::Env::Deployment::action_post_failed : [
+		Genesis::Env::Deployment::action_failed,
+		Genesis::Env::Deployment::action_succeeded,
+		Genesis::Env::Deployment::action_post_failed,
+	]->[$ok//0];
+	$keep->($result, $record_error, $artifacts);
 	my $recorded = $self->manifest_store =~ /^(?:exodus|hybrid)$/;
 	if ($recorded) {
 		# If the manifest_store uses exodus, then we need to update the exodus
 		# deployment audit data to indicate the deployment has been terminated
 		# Set exodus data to indicate the deployment has been terminated
 		$self->vault->authenticate;
-		my $result = $record_error ? Genesis::Env::Deployment::action_post_failed : [
-			Genesis::Env::Deployment::action_failed,
-			Genesis::Env::Deployment::action_succeeded,
-			Genesis::Env::Deployment::action_post_failed,
-		]->[$ok//0];
 		$self->update_deployment_exodus(
 			'terminate' => $result,
 			reason    => $reason,
@@ -7242,18 +7500,20 @@ sub terminate {
 			($record_error ? (error => $record_error) : ()),
 		);
 	} else {
-		# No exodus deployment audit data to update, so just remove the base exodus data
-		$self->vault->authenticate->clear($self->exodus_base);
+		# No exodus deployment audit data to update, so just remove the base
+		# exodus data, which is this store's record that the deployment is gone.
+		eval { $self->vault->authenticate->clear($self->exodus_base); 1 } or do {
+			my $clear_failure = $@;
+			bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($clear_failure),
+				"The BOSH deployment for #C{%s} has been deleted, but Genesis could not ".
+				"clear its exodus data: %s\n\n%s",
+				$self->name, _error_text($clear_failure), $self->_unrecorded_terminate_remedy
+			);
+		};
 	}
 
-	# A local state copy is removed whatever the store, because the next
-	# deploy would adopt a stray one as the state of what is deployed.  The
-	# other local copies are removed unless the store is exodus, as before.
-	my $local = ".genesis/manifests/".$self->name;
-	unlink $_ for grep {-f $_} map {$self->path($local.$_)} (
-		'-state.yml', '-state.json',
-		$self->manifest_store ne 'exodus' ? ('.yml', '.vars', '-store.yml') : ()
-	);
+	$self->_remove_local_copies;
+	$self->_clear_pending_terminate;
 
 	my $where = ($recorded && $artifacts->{log})
 		? "\n\nThe termination is recorded, with its log; read the log with #C{$read_log}."
