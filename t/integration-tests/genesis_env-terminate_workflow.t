@@ -155,7 +155,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 14;
+	plan tests => 15;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -1455,6 +1455,100 @@ EOH
 			unlink $env->top->path('.genesis/pending-terminate');
 			like($out, qr/could not keep the outcome/, "the terminate warns that nothing was kept");
 			like("$err", qr/run genesis termination-test terminate --force again/, "and the remedy says --force");
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 12: what a terminated create-env environment hands bosh next
+	# ------------------------------------------------------------------
+	subtest "a create-env environment's state across a terminate" => sub {
+		plan tests => 2;
+
+		subtest "the next terminate reads a failed terminate's state from its record" => sub {
+			plan tests => 10;
+			# The exodus store keeps no local copy past the first terminate's
+			# fallback, so the state the next terminate is handed can only
+			# come from the record the failed one wrote.
+			$env->top->config->set('manifest_store', 'exodus');
+			reset_exodus_data($env, reason => 'record source deploy');
+			reset_secrets($env);
+			rmtree($pending_dir) if -d $pending_dir;
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-before"}\n));
+			sleep 1; # Records are keyed by the second they are written in.
+			my %handed;
+			my ($rc, $out, $err) = $create_env_terminate->(\%handed,
+				delete_rc => 1, left_state => qq({"current_vm_cid":"vm-partial"}\n));
+			ok(defined($rc) && !$rc, "the failed delete-env fails the terminate");
+			my $failed = $newest->();
+			ok($failed->action eq 'terminate' && !$failed->succeeded, "and writes a failed terminate record");
+			is($failed->artifact('state'), qq({"current_vm_cid":"vm-partial"}\n), "which archives what delete-env left");
+			is(main::slurp($local_copy->('-state.json')), qq({"current_vm_cid":"vm-before"}\n),
+				"while the local copy still holds the state from before");
+
+			sleep 1;
+			%handed = ();
+			($rc, $out, $err) = $create_env_terminate->(\%handed);
+			$env->top->config->set('manifest_store', 'hybrid');
+			diag("terminate died: $err") if $err;
+			ok($rc, "the next terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-partial"}\n), "and hands delete-env the state from that record");
+			is($handed{manifest}, $failed->artifact('manifest'), "with the manifest from the same record");
+			my $ts = $failed->timestamp;
+			like($out, qr/state file comes from the failed termination of \Q$ts\E/, "and says where they came from");
+			is($env->deployment_state, "terminated", "the environment reads as terminated");
+			ok(!-f $local_copy->('-state.json'), "and the local state copy is removed");
+		};
+
+		subtest "the first deploy after a terminate gives create-env no state" => sub {
+			plan tests => 5;
+			# The history holds a failed terminate whose record carries
+			# state, and then the terminate that deleted the deployment.
+			$deployed_create_env->(qq({"current_vm_cid":"vm-before"}\n));
+			my %handed;
+			my ($rc) = $create_env_terminate->(\%handed,
+				delete_rc => 1, left_state => qq({"current_vm_cid":"vm-partial"}\n));
+			ok(defined($rc) && !$rc, "a failed delete-env leaves its state in a record");
+			sleep 1;
+			($rc) = $create_env_terminate->(\%handed);
+			ok($rc && $env->deployment_state eq 'terminated', "and the next terminate deletes the deployment");
+
+			require Service::BOSH::CreateEnvProxy;
+			no warnings 'redefine';
+			local *Genesis::Env::use_create_env = sub { 1 };
+			local *Genesis::Env::iaas = sub { 'vsphere' };
+			local $env->{__bosh};
+			local *Genesis::Env::_pre_deploy = sub {
+				my ($self) = @_;
+				my $state = $self->{deployment_state};
+				$state->{manifest_path} = $self->deployment_cache_path_lookup('manifest');
+				$state->{vars_path} = $self->deployment_cache_path_lookup('vars');
+				put_file($state->{manifest_path}, "--- {name: termination-test}\n");
+				put_file($state->{vars_path}, "--- {}\n");
+				return 1;
+			};
+			local *Genesis::Env::_post_deploy = sub { $_[0]->{deployment_state}{ok} };
+			my (%given, $called);
+			local *Service::BOSH::CreateEnvProxy::create_env = sub {
+				my ($self, $manifest, %o) = @_;
+				$called++;
+				$given{state} = -f $o{state} ? main::slurp($o{state}) : undef;
+				$given{store} = $o{store} && -f $o{store} ? main::slurp($o{store}) : undef;
+				return ("Finished", 0, undef);
+			};
+			my ($ok, $err);
+			my $out = combined_from {
+				$ok = eval { $env->deploy(reason => 'first deploy after terminate', yes => 1) };
+				$err = $@;
+			};
+			diag("deploy died: $err") if $err;
+			is($called, 1, "the deploy runs bosh create-env");
+			ok(!defined($given{state}), "and hands it no state, so create-env starts fresh");
+			ok(!defined($given{store}) && $out !~ /Recovering the state file/,
+				"and recovers nothing from before the terminate");
+			$env->deployment_cache_cleanup;
+			$env->deployments->reset;
+			delete $env->{deployment_state};
 		};
 	};
 };
