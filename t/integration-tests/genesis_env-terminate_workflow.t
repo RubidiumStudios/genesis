@@ -155,7 +155,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 12;
+	plan tests => 13;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -1241,6 +1241,61 @@ EOH
 			like("$err", qr/genesis termination-test remove-secrets 'type!=userprovided'/,
 				"the error gives the command that removes the secrets left");
 			ok(scalar(grep {$_->exists} $env->secrets_plan->secrets), "and the secrets are still there");
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 10: a forced terminate of a terminated create-env environment
+	# ------------------------------------------------------------------
+	# A hook that notes it ran, to show whether a terminate got that far.
+	my $hook_ran = workdir.'/terminate-hook-ran-at-all';
+	my $noting_hook = "#!/bin/bash\ntouch '$hook_ran'\n";
+
+	subtest "a forced terminate of a terminated create-env environment" => sub {
+		plan tests => 2;
+
+		subtest "with no state left, it says so before any hook runs and records the attempt" => sub {
+			plan tests => 11;
+			reset_exodus_data($env, reason => 'forced test deploy');
+			reset_secrets($env);
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-gone"}\n));
+			my %handed;
+			my ($rc) = $create_env_terminate->(\%handed);
+			ok($rc, "the first terminate succeeds");
+			is($env->deployment_state, 'terminated', "and the environment reads as terminated");
+
+			my $count = scalar(deployment_lookup($env));
+			# Records are keyed by the second they are written in.
+			sleep 1;
+			unlink $hook_ran;
+			$set_hook->(sh => $noting_hook);
+			my ($out, $err);
+			($rc, $out, $err) = $create_env_terminate->(\%handed);
+			$set_hook->(sh => undef);
+			ok(defined($rc) && !$rc, "the forced terminate returns false");
+			ok(!$err, "without an error");
+			like($out, qr/already been terminated/, "it says the environment is already terminated");
+			like($out, qr/no create-env state left/, "and that there is no state left to delete");
+			ok(!-f $hook_ran, "no hook runs");
+			is($handed{calls}, 1, "delete-env is not called again");
+			is(scalar(deployment_lookup($env)), $count + 1, "the attempt is recorded");
+			my $record = $newest->();
+			ok(!$record->succeeded && !(grep {defined} $record->artifact_types),
+				"as a failed terminate that archives nothing");
+			like($record->error, qr/already terminated/i, "whose error says why");
+		};
+
+		subtest "with a local state copy left, it goes ahead" => sub {
+			plan tests => 3;
+			# The environment is terminated from the subtest before.
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-again"}\n));
+			my %handed;
+			my ($rc, $out, $err) = $create_env_terminate->(\%handed);
+			diag("terminate died: $err") unless $rc;
+			ok($rc, "the forced terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-again"}\n), "and delete-env is handed the state left");
+			ok(!-f $local_copy->('-state.json'), "the local state copy is removed afterward");
 		};
 	};
 };

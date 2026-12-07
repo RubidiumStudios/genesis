@@ -5320,6 +5320,20 @@ sub _terminate_state_source {
 }
 
 # }}}
+# _create_env_state_left - whether a create-env terminate has a state file to hand to delete-env {{{
+#
+# A repository store keeps the state only in the local manifests directory.
+# The other stores keep it in the records since the last terminate, and a
+# local copy is the fallback when no record holds one.
+sub _create_env_state_left {
+	my ($self) = @_;
+	my $local = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
+	return 1 if $local;
+	return 0 if $self->manifest_store eq 'repository';
+	return $self->deployments->latest(artifacts => ['state'], since_terminate => 1) ? 1 : 0;
+}
+
+# }}}
 # deploy - deploy the environment {{{
 sub deploy {
 	my ($self, %opts) = @_;
@@ -6630,15 +6644,35 @@ sub terminate {
 
 		my $term_user   = $last_deployment->lookup('user.shell');
 		my $term_reason = $last_deployment->reason;
+
+		# A create-env environment is deleted from its state file, and once
+		# it is terminated there is one only when something since has left
+		# one: a failed create-env, or a local copy.  Without one, a forced
+		# terminate has nothing to hand to delete-env, so it stops here,
+		# before any hook runs against an environment that is gone.
+		my $nothing_left = $force && $self->use_create_env && !$self->_create_env_state_left;
 		warning(
 			"\nEnvironment #C{%s} has already been terminated%s on %s at %s UTC%s\n\n%s",
 			$self->name,
 			$term_user   ? ' by #B{'.$term_user.'}' : '',
 			$date, $time,
 			$term_reason ? " for reason: '#Y{".$term_reason."}'" : '',
-			$force ? 'Forcing termination anyway...' : 'Cowardly refusing to terminate.  Use --force to attempt anyway.'
+			$nothing_left ? "It has no create-env state left for #C{bosh delete-env}, so there is nothing to terminate."
+			: $force      ? 'Forcing termination anyway...'
+			:               'Cowardly refusing to terminate.  Use --force to attempt anyway.'
 		);
 		return 0 unless $force;
+		if ($nothing_left) {
+			return 0 if $dryrun;
+			return $self->_create_deployment_audit_log(
+				'terminate' => Genesis::Env::Deployment::action_failed,
+				%audit_data,
+				artifacts => {},
+				error     => "The environment was already terminated, and no create-env state was left for ".
+				             "`bosh delete-env`, so nothing was deleted.",
+				returns   => 0,
+			);
+		}
 	}
 
 	# All the pronmpting has already been done in the Command phase
