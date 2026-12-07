@@ -155,7 +155,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 11;
+	plan tests => 12;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -734,7 +734,7 @@ EOF
 	};
 
 	subtest "terminate writes its record" => sub {
-		plan tests => 9;
+		plan tests => 8;
 
 		subtest "director terminate writes a successful terminate record" => sub {
 			plan tests => 8;
@@ -761,7 +761,7 @@ EOF
 		};
 
 		subtest "a failed delete-deployment writes a failed record and returns false" => sub {
-			plan tests => 10;
+			plan tests => 12;
 			reset_exodus_data($env, reason => 'record test deploy');
 			my $count = scalar(deployment_lookup($env));
 			my $failing = workdir.'/failing-bosh';
@@ -789,6 +789,9 @@ EOS
 			like($log_of->($record), qr/^bosh exit code: 1$/m, "the log archives the failed delete");
 			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
 			is($record->lookup('delete_rc'), 1, "the record keeps the delete's exit code");
+			my $read_log = sprintf("genesis %s info %s --print-artifact log", $env->name, $record->timestamp);
+			like($record->error, qr/\Q$read_log\E/, "its error names the record that holds the log");
+			like($out, qr/\Q$read_log\E/, "and so does what the terminate prints");
 		};
 
 		subtest "terminate on a no-hook director env records its refusal" => sub {
@@ -809,44 +812,13 @@ EOS
 			like($record->error, qr/no terminate hook/, "its error gives the reason");
 		};
 
-		subtest "a failed before-hook writes an artifact-less failed record" => sub {
-			plan tests => 6;
-			reset_exodus_data($env, reason => 'record test deploy');
-			my $count = scalar(deployment_lookup($env));
-			no warnings 'redefine';
-			my $has_hook = \&Genesis::Env::has_hook;
-			my $run_hook = \&Genesis::Env::run_hook;
-			local *Genesis::Env::has_hook = sub { $_[1] eq 'terminate' ? 1 : $has_hook->(@_) };
-			local *Genesis::Env::run_hook = sub {
-				my ($self, $hook, %o) = @_;
-				return 0 if $hook eq 'terminate' && $o{mode} eq 'before';
-				return $run_hook->(@_);
-			};
-			my ($rc) = $terminate->();
-			ok(defined($rc) && !$rc, "the terminate returns false");
-			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
-			my $record = $newest->();
-			ok(!$record->succeeded, "it is a failed terminate");
-			is_deeply([$record->artifact_types], [], "and it archives nothing");
-			like($record->error, qr/termination hook failed/i, "its error names the hook");
-			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
-		};
-
 		subtest "a dry run writes no record" => sub {
-			plan tests => 4;
+			plan tests => 2;
 			reset_exodus_data($env, reason => 'record test deploy');
 			my $count = scalar(deployment_lookup($env));
 			my ($rc) = $terminate->(dryrun => 1);
 			ok($rc, "the dry run succeeds");
 			is(scalar(deployment_lookup($env)), $count, "and writes no record");
-
-			no warnings 'redefine';
-			my $has_hook = \&Genesis::Env::has_hook;
-			local *Genesis::Env::has_hook = sub { $_[1] eq 'terminate' ? 1 : $has_hook->(@_) };
-			local *Genesis::Env::run_hook = sub { 0 };
-			($rc) = $terminate->(dryrun => 1);
-			ok(defined($rc) && !$rc, "a dry run whose before-hook fails returns false");
-			is(scalar(deployment_lookup($env)), $count, "and writes no record either");
 		};
 
 		subtest "the local state copy is removed in every store" => sub {
@@ -1124,6 +1096,151 @@ EOS
 			ok($rc, "the dry run succeeds");
 			ok(!-d $cache, "and no deploy cache is left behind");
 			unlink $local_copy->('-state.json');
+		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 9: a terminate hook that really fails
+	# ------------------------------------------------------------------
+	# A kit hook that fails makes run_hook raise, so these use real hooks
+	# in the dev kit: a shell hook, and a Perl hook whose before and after
+	# steps answer done(0) when TERMINATE_HOOK_FAILS names them.
+	my $perl_hook = <<'EOH';
+package Genesis::Hook::Terminate::FailingFixture v1.0.0;
+use strict;
+use warnings;
+use parent qw(Genesis::Hook::Terminate);
+sub before_terminate { ($ENV{TERMINATE_HOOK_FAILS} // '') eq 'before' ? 0 : 1 }
+sub after_terminate  { ($ENV{TERMINATE_HOOK_FAILS} // '') eq 'after'  ? 0 : 1 }
+sub failed_terminate { 1 }
+1;
+EOH
+	# A shell hook is not told which step it runs for, so this one passes
+	# the first time it runs and fails the second.
+	my $ran_once = workdir.'/terminate-hook-ran';
+	my $after_fails_sh = "#!/bin/bash\nif [[ -f '$ran_once' ]] ; then echo 'clean-up step failed' >&2 ; exit 1 ; fi\ntouch '$ran_once'\n";
+
+	# What every hook failure before the delete leaves: a failed record
+	# with nothing archived, an environment still deployed, and the hook's
+	# own error raised.
+	my $before_fails = sub {
+		my (%o) = @_;
+		reset_exodus_data($env, reason => 'hook test deploy');
+		my $count = scalar(deployment_lookup($env));
+		my ($rc, $out, $err) = $terminate->();
+		ok(!defined($rc), "the terminate does not return");
+		like("$err", qr/Could not run 'terminate' hook successfully/, "it raises the hook's own error");
+		is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+		my $record = $newest->();
+		is($record->action, 'terminate', "the newest record is the terminate");
+		ok(!$record->succeeded, "it is a failed terminate");
+		is_deeply([$record->artifact_types], [], "and it archives nothing");
+		like($record->error, qr/termination hook failed before anything was deleted/i, "its error says nothing was deleted");
+		like($record->error, qr/Could not run 'terminate' hook/, "and carries the hook's error");
+		is($env->deployment_state, 'deployed', "the environment still reads as deployed");
+	};
+
+	# What every failure after a delete that went through leaves: a
+	# post-failed record, cleared exodus data, no local state copy, and an
+	# error that says the deployment was deleted.
+	my $after_fails = sub {
+		my (%o) = @_;
+		reset_exodus_data($env, reason => 'hook test deploy');
+		mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+		my $state = $env->path('.genesis/manifests/'.$env->name.'-state.json');
+		put_file($state, "{}\n");
+		my $count = scalar(deployment_lookup($env));
+		my ($rc, $out, $err) = $terminate->();
+		ok(!defined($rc), "the terminate does not return to the success message");
+		like("$err", qr/deployment for termination-test was deleted/i, "its error says the deployment was deleted");
+		like("$err", $o{error}, "and carries the error of the step that failed");
+		ok(Genesis::raised($err) && ($err->exitcode // 1), "and it stops the command, which exits non-zero");
+		unlike($out, qr/terminated successfully/, "no success message is printed");
+		is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+		my $record = $newest->();
+		is($record->result, 'post-failed', "its result says the delete succeeded and a later step failed");
+		is($record->lookup('delete_rc'), 0, "and it keeps the delete's exit code");
+		like($record->error, $o{error}, "its error carries the step's error");
+		my $read_log = sprintf("genesis %s info %s --print-artifact log", $env->name, $record->timestamp);
+		like("$err", qr/\Q$read_log\E/, "the console error names the record that holds the log");
+		is($env->deployment_state, 'terminated', "the environment reads as terminated");
+		my $exodus = scalar($env->exodus_lookup());
+		ok(!defined($exodus) || !keys(%$exodus), "the exodus data is cleared");
+		ok(!-f $state, "the local state copy is removed");
+		return $record;
+	};
+
+	subtest "a terminate hook that fails" => sub {
+		plan tests => 7;
+
+		subtest "a shell before-hook that exits non-zero is recorded" => sub {
+			plan tests => 9;
+			$set_hook->(sh => "#!/bin/bash\necho 'not today' >&2\nexit 1\n");
+			$before_fails->();
+			$set_hook->(sh => undef);
+		};
+
+		subtest "a Perl before-hook that answers done(0) is recorded" => sub {
+			plan tests => 9;
+			$set_hook->(pm => $perl_hook);
+			local $ENV{TERMINATE_HOOK_FAILS} = 'before';
+			$before_fails->();
+			$set_hook->(pm => undef);
+		};
+
+		subtest "a dry run whose before-hook fails raises its error and records nothing" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'hook test deploy');
+			my $count = scalar(deployment_lookup($env));
+			$set_hook->(sh => "#!/bin/bash\necho 'not today' >&2\nexit 1\n");
+			my ($rc, $out, $err) = $terminate->(dryrun => 1);
+			$set_hook->(sh => undef);
+			ok(!defined($rc), "the dry run does not return");
+			like("$err", qr/Could not run 'terminate' hook successfully/, "it raises the hook's own error");
+			is(scalar(deployment_lookup($env)), $count, "and writes no record");
+		};
+
+		subtest "a shell after-hook that fails once the delete went through" => sub {
+			plan tests => 14;
+			unlink $ran_once;
+			$set_hook->(sh => $after_fails_sh);
+			my $record = $after_fails->(error => qr/Could not run 'terminate' hook successfully/);
+			$set_hook->(sh => undef);
+			unlink $ran_once;
+			like($log_of->($record), qr/^Outcome: Termination succeeded, but .*hook.* failed\.$/m,
+				"the archived log says the delete succeeded and the hook failed");
+		};
+
+		subtest "a Perl after-hook that answers done(0) once the delete went through" => sub {
+			plan tests => 13;
+			$set_hook->(pm => $perl_hook);
+			local $ENV{TERMINATE_HOOK_FAILS} = 'after';
+			$after_fails->(error => qr/Could not run 'terminate' hook successfully/);
+			$set_hook->(pm => undef);
+		};
+
+		subtest "a clean-up step that dies once the delete went through" => sub {
+			plan tests => 15;
+			no warnings 'redefine';
+			local *Genesis::Env::secrets_plan = sub { die "the secrets store went away\n" };
+			my $record = $after_fails->(error => qr/the secrets store went away/);
+			unlike($record->error, qr/ line \d+/, "its error leaves out where in the code it died");
+			like($log_of->($record), qr/^Outcome: Termination succeeded, but .*failed\.$/m,
+				"the archived log says the delete succeeded and a later step failed");
+		};
+
+		subtest "a failed after-hook leaves the clean-up undone and says so" => sub {
+			plan tests => 2;
+			reset_exodus_data($env, reason => 'hook test deploy');
+			reset_secrets($env);
+			unlink $ran_once;
+			$set_hook->(sh => $after_fails_sh);
+			my ($rc, $out, $err) = $terminate->(secrets => 1, flags => '--force --no-user-secrets --yes');
+			$set_hook->(sh => undef);
+			unlink $ran_once;
+			like("$err", qr/genesis termination-test remove-secrets 'type!=userprovided'/,
+				"the error gives the command that removes the secrets left");
+			ok(scalar(grep {$_->exists} $env->secrets_plan->secrets), "and the secrets are still there");
 		};
 	};
 };
