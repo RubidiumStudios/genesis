@@ -6618,6 +6618,15 @@ sub terminate {
 
 	my $start = gettimeofday();
 
+	# Every attempt is recorded, apart from a dry run, and the record archives
+	# what the terminate leaves behind: its own log, and for a create-env env
+	# whatever of the manifest, vars, state, and store delete-env left.  The
+	# deploy cache is gone by the time the record is built, so those files are
+	# staged in the work path first.
+	my $stage = $self->workpath('terminate');
+	rmtree($stage) if -d $stage;
+	my $staged = {};
+
 	if ($self->has_hook('terminate')) {
 		$self->notify(
 			'running %s termination hooks before deployment is terminated...%s',
@@ -6625,23 +6634,34 @@ sub terminate {
 			$dryrun ? ' (dry-run)' : '',
 		);
 		$ok = $self->run_hook('terminate', %opts, env => $self, mode => 'before');
-		return unless $ok;
-	} elsif ($self->is_bosh_director) {
+		unless ($ok) {
+			return 0 if $dryrun;
+			# Nothing has been deleted, so there is nothing to archive.
+			return $self->_create_deployment_audit_log(
+				'terminate' => Genesis::Env::Deployment::action_failed,
+				%audit_data,
+				artifacts => {},
+				error     => "The termination hook failed before anything was deleted; see above for details.",
+				returns   => 0,
+			);
+		}
+	} elsif ($self->is_bosh_director && !$force) {
+		my @refusal = (
+			"Cowardly refusing to terminate a BOSH director environment without a ".
+			"termination hook.  Please upgrade your kit to a version that supports ".
+			"termination hooks, or use --force to terminate anyway (this will ".
+			"likely leave orphaned resources on your IaaS unless you manually ".
+			"cleaned it up first)."
+		);
+		bail(@refusal) if $dryrun;
 		$self->_create_deployment_audit_log(
 			'terminate' => Genesis::Env::Deployment::action_failed,
-			reason      => $reason,
+			%audit_data,
+			artifacts   => {},
 			error       => "Aborted due to unsupported BOSH director kit (no terminate hook) - no --force specified",
-			started     => $start_time,
-			flags       => $opts{flags} || '',
-			bails_with  => [
-				"Cowardly refusing to terminate a BOSH director environment without a ".
-				"termination hook.  Please upgrade your kit to a version that supports ".
-				"termination hooks, or use --force to terminate anyway (this will ".
-				"likely leave orphaned resources on your IaaS unless you manually ".
-				"cleaned it up first)."
-			]
-		) unless $force;
-
+			bails_with  => [@refusal],
+		);
+	} elsif ($self->is_bosh_director) {
 		warning(
 			"\nTerminating a BOSH director environment without a termination hook.  ".
 			"This will likely leave orphaned resources on your IaaS unless you ".
@@ -6657,6 +6677,11 @@ sub terminate {
 	my $results = {};
 	if ($self->use_create_env) {
 		$self->notify("preparing to delete a create-env environment...");
+		# A deploy that was interrupted keeps its cache for a rejoin, and what
+		# it left there is neither what delete-env is handed nor what the
+		# record archives, so the cache starts empty.
+		unlink $_ for values %{$self->deployment_cache_path_lookup('existing')};
+
 		# Gather all the files needed to send to delete-env
 		my $files = {};
 		if ($self->manifest_store eq 'repository') {
@@ -6748,6 +6773,19 @@ sub terminate {
 				? $self->deployment_cache_path_lookup('store')
 				: undef,
 		);
+		# A partial delete leaves a state file that is the only account of
+		# what still exists, and the next terminate needs it together with
+		# the manifest it was run with, so what delete-env left is staged
+		# before the cache goes.
+		unless ($dryrun) {
+			for my $type (qw/manifest vars state store/) {
+				my $file = $self->deployment_cache_path_lookup($type);
+				next unless -f $file && -s $file;
+				mkdir_or_fail($stage) unless -d $stage;
+				$staged->{$type} = "$stage/".basename($file);
+				copy_or_fail($file, $staged->{$type});
+			}
+		}
 		$self->deployment_cache_cleanup;
 		$ok = ($rc == 0);
 		$results->{delete_env} = {
@@ -6762,6 +6800,9 @@ sub terminate {
 			msg => $out,
 			rc => $rc
 		};
+		# Nothing in the cache is handed to bosh here, so whatever a deploy
+		# left there goes with the deployment.
+		$self->deployment_cache_cleanup unless $dryrun;
 		if ($ok) {
 			if ($clean_up{resources} ) {
 				$self->notify("cleaning up any unused resources...");
@@ -6792,25 +6833,38 @@ sub terminate {
 		$ok = 0 unless (ref($hook_results) eq 'HASH' ? $hook_results->{success} : $hook_results);
 	}
 
+	# The log is written once the outcome is known, and the record archives it
+	# with whatever was staged, keeping only the files that hold something.
+	my $artifacts = {};
+	unless ($dryrun) {
+		my ($ran) = grep {ref($_) eq 'HASH'} @{$results}{qw/delete_env delete_deployment/};
+		if ($ran) {
+			mkdir_or_fail($stage) unless -d $stage;
+			$staged->{log} = $self->_save_deploy_log(
+				"$stage/".$self->name."-output.log", $ran->{msg}, $ran->{rc},
+				!$ok      ? 'Termination failed.'
+				: $ok == 2 ? 'Termination succeeded, but cleaning up unused resources failed.'
+				:            'Termination succeeded.'
+			);
+		}
+		$artifacts = {map {($_ => $staged->{$_})} grep {-s $staged->{$_}} keys %$staged};
+	}
+
+	return 0 if !$ok && $dryrun;
 	return $self->_create_deployment_audit_log(
 		'terminate' => Genesis::Env::Deployment::action_failed,
 		%audit_data,
+		artifacts => $artifacts,
+		returns   => 0,
 		error => sub {
 			my ($env, $results) = @_;
-			my $error_message = "Deployment failed with the following issues:\n";
+			my $error_message = "Termination failed with the following issues:\n";
 
-
-			if ($results->{delete_env} && ref($results->{delete_env}) eq 'HASH' && !$results->{delete_env}{rc}) {
+			for my $step (qw/delete_env delete_deployment/) {
+				my $ran = $results->{$step};
+				next unless ref($ran) eq 'HASH' && defined($ran->{rc}) && $ran->{rc};
 				$error_message .= sprintf(
-					"  - Error during `bosh delete-env`: %s\n",
-					$results->{delete_env}{msg}
-				);
-			}
-
-			if ($results->{delete_deployment} && ref($results->{delete_deployment}) eq 'HASH' && !defined($results->{delete_deployment_rc})) {
-				$error_message .= sprintf(
-					"  - Error during `bosh delete-deployment`: %s\n",
-					$results->{delete_deployment}
+					"  - `bosh %s` exited %s\n", $step =~ s/_/-/r, $ran->{rc}
 				);
 			}
 
@@ -6822,6 +6876,12 @@ sub terminate {
 			} elsif (defined($results->{hook}) && !$results->{hook}) {
 				$error_message .= "  - Termination hook failed: See above for details\n";
 			}
+
+			$error_message .= sprintf(
+				"\nThe output of the delete is archived as this record's log artifact; read it with ".
+				"`genesis %s info <timestamp> --print-artifact log`.\n",
+				$env->name
+			) if $artifacts->{log};
 			return $error_message;
 		}->($self,$results)
 	) unless $ok;
@@ -6995,26 +7055,25 @@ sub terminate {
 		]->[$ok//0];
 		$self->update_deployment_exodus(
 			'terminate' => $result,
-			reason  => $reason,
-			flags   => $term_flags,
-			started => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
-			quiet   => 1,
+			reason    => $reason,
+			flags     => $term_flags,
+			started   => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
+			artifacts => $artifacts,
+			quiet     => 1,
 		);
 	} else {
 		# No exodus deployment audit data to update, so just remove the base exodus data
 		$self->vault->authenticate->clear($self->exodus_base);
 	}
 
-	if ($self->manifest_store ne 'exodus') {
-		# Remove any lingering manifest files from the repo
-		unlink $_ for grep {-f $_} (
-			$self->path(".genesis/manifests/".$self->name.".yml"),
-			$self->path(".genesis/manifests/".$self->name.".vars"),
-			$self->path(".genesis/manifests/".$self->name."-state.yml"),
-			$self->path(".genesis/manifests/".$self->name."-state.json"),
-			$self->path(".genesis/manifests/".$self->name."-store.yml")
-		);
-	}
+	# A local state copy is removed whatever the store, because the next
+	# deploy would adopt a stray one as the state of what is deployed.  The
+	# other local copies are removed unless the store is exodus, as before.
+	my $local = ".genesis/manifests/".$self->name;
+	unlink $_ for grep {-f $_} map {$self->path($local.$_)} (
+		'-state.yml', '-state.json',
+		$self->manifest_store ne 'exodus' ? ('.yml', '.vars', '-store.yml') : ()
+	);
 	return 1;
 }
 
@@ -8726,7 +8785,7 @@ sub _create_deployment_audit_log {
 	}
 
 	$self->deployments->reset;
-	return $returns
+	return defined($returns)
 		? (ref($returns) eq 'CODE' ? $returns->($self) : $returns)
 		: 1;
 }

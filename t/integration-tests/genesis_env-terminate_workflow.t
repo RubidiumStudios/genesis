@@ -111,10 +111,12 @@ sub reset_exodus_data {
 	);
 	$env->vault->set($env->exodus_base, 'sequence', 1);
 
-	# Set up deployment cache
+	# Set up deployment cache.  A finished deploy leaves no log or state in
+	# it, because the deploy archives both and cleans up, so neither is
+	# seeded and a terminate has to bring its own.
 	my $filemap = $env->deployment_cache_setup('preserve');
 	mkfile_or_fail($filemap->{$_}, "Contents of $_ file")
-		for (grep {! -f $filemap->{$_}} keys %$filemap);
+		for (grep {! -f $filemap->{$_}} grep {!/^(?:deploy_log|state)$/} keys %$filemap);
 
 	$env->deployments->reset;
 	delete $env->{deployment_state};
@@ -152,7 +154,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 8;
+	plan tests => 9;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -693,6 +695,170 @@ EOF
 		# ------ Cleanup: restore policy to default ------
 		$env->top->config->set('deployment_change_reason_required_size', 0);
 		delete $env->{__deployment_change_reason_required_size_policy};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 6: every terminate attempt writes its record
+	# ------------------------------------------------------------------
+	subtest "terminate writes its record" => sub {
+		plan tests => 7;
+
+		my $terminate = sub {
+			my (%o) = @_;
+			my $rc;
+			my $out = combined_from {
+				local $ENV{GENESIS_NO_UTF8} = 1;
+				$rc = $env->terminate(
+					force        => 1,
+					noprompt     => 1,
+					reason       => 'record test',
+					flags        => '--force --yes',
+					resources    => 0,
+					secrets      => 0,
+					user_secrets => 0,
+					credhub      => 0,
+					networking   => 0,
+					%o,
+				);
+			};
+			$env->deployments->reset;
+			delete $env->{deployment_state};
+			return ($rc, $out);
+		};
+		my $cache = $env->top->path('.genesis/deploy-cache/'.$env->name);
+		my $newest = sub { ($env->deployments->all)[0] };
+		my $log_of = sub {
+			my ($record) = @_;
+			return (grep {$_ eq 'log'} $record->artifact_types) ? $record->artifact('log') : '';
+		};
+
+		subtest "director terminate writes a successful terminate record" => sub {
+			plan tests => 7;
+			reset_exodus_data($env, reason => 'record test deploy');
+			my ($rc) = $terminate->();
+			ok($rc, "the terminate succeeds");
+			my $record = $newest->();
+			is($record->action, 'terminate', "the newest record is the terminate");
+			ok($record->succeeded, "and it succeeded");
+			my @types = $record->artifact_types;
+			ok((grep {$_ eq 'log'} @types), "it archives the terminate's log");
+			ok(!(grep {$_ eq 'state'} @types), "and no state, since a director env has none");
+			like($log_of->($record), qr/^bosh exit code: 0$/m, "the log ends with the bosh exit code");
+			like($log_of->($record), qr/^Outcome: Termination succeeded\.$/m, "and the outcome");
+		};
+
+		subtest "director terminate leaves no deploy cache" => sub {
+			plan tests => 2;
+			reset_exodus_data($env, reason => 'record test deploy');
+			ok(-d $cache, "the deploy has left a cache behind");
+			$terminate->();
+			ok(!-d $cache, "the terminate removes it");
+		};
+
+		subtest "a failed delete-deployment writes a failed record and returns false" => sub {
+			plan tests => 9;
+			reset_exodus_data($env, reason => 'record test deploy');
+			my $count = scalar(deployment_lookup($env));
+			my $failing = workdir.'/failing-bosh';
+			put_file($failing, <<EOS);
+#!/bin/bash
+if [[ " \$* " == *" delete-deployment "* ]] ; then
+  echo "Deleting deployment: director said no"
+  exit 1
+fi
+exec $ENV{GENESIS_BOSH_COMMAND} "\$@"
+EOS
+			chmod(0755, $failing);
+			my ($rc, $out) = do {
+				local $ENV{GENESIS_BOSH_COMMAND} = $failing;
+				$terminate->();
+			};
+			ok(defined($rc) && !$rc, "the terminate returns false");
+			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+			my $record = $newest->();
+			is($record->action, 'terminate', "the newest record is the terminate");
+			ok(!$record->succeeded, "and it failed");
+			like($record->error, qr/Termination failed/, "its error says the termination failed");
+			like($record->error, qr/exited 1\b/, "and names the bosh exit code");
+			unlike($record->error, qr/HASH\(0x/, "not a hash reference");
+			like($log_of->($record), qr/^bosh exit code: 1$/m, "the log archives the failed delete");
+			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
+		};
+
+		subtest "terminate on a no-hook director env records its refusal" => sub {
+			plan tests => 5;
+			reset_exodus_data($env, reason => 'record test deploy');
+			my $count = scalar(deployment_lookup($env));
+			no warnings 'redefine';
+			local *Genesis::Env::is_bosh_director = sub { 1 };
+			throws_ok {
+				quietly { $env->terminate(force => 0, noprompt => 1, reason => 'record test') };
+			} qr/Cowardly refusing to terminate a BOSH director environment/,
+				"the terminate refuses";
+			$env->deployments->reset;
+			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+			my $record = $newest->();
+			ok(!$record->succeeded, "it is a failed terminate");
+			is_deeply([$record->artifact_types], [], "and it archives nothing");
+			like($record->error, qr/no terminate hook/, "its error gives the reason");
+		};
+
+		subtest "a failed before-hook writes an artifact-less failed record" => sub {
+			plan tests => 6;
+			reset_exodus_data($env, reason => 'record test deploy');
+			my $count = scalar(deployment_lookup($env));
+			no warnings 'redefine';
+			my $has_hook = \&Genesis::Env::has_hook;
+			my $run_hook = \&Genesis::Env::run_hook;
+			local *Genesis::Env::has_hook = sub { $_[1] eq 'terminate' ? 1 : $has_hook->(@_) };
+			local *Genesis::Env::run_hook = sub {
+				my ($self, $hook, %o) = @_;
+				return 0 if $hook eq 'terminate' && $o{mode} eq 'before';
+				return $run_hook->(@_);
+			};
+			my ($rc) = $terminate->();
+			ok(defined($rc) && !$rc, "the terminate returns false");
+			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+			my $record = $newest->();
+			ok(!$record->succeeded, "it is a failed terminate");
+			is_deeply([$record->artifact_types], [], "and it archives nothing");
+			like($record->error, qr/termination hook failed/i, "its error names the hook");
+			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
+		};
+
+		subtest "a dry run writes no record" => sub {
+			plan tests => 4;
+			reset_exodus_data($env, reason => 'record test deploy');
+			my $count = scalar(deployment_lookup($env));
+			my ($rc) = $terminate->(dryrun => 1);
+			ok($rc, "the dry run succeeds");
+			is(scalar(deployment_lookup($env)), $count, "and writes no record");
+
+			no warnings 'redefine';
+			my $has_hook = \&Genesis::Env::has_hook;
+			local *Genesis::Env::has_hook = sub { $_[1] eq 'terminate' ? 1 : $has_hook->(@_) };
+			local *Genesis::Env::run_hook = sub { 0 };
+			($rc) = $terminate->(dryrun => 1);
+			ok(defined($rc) && !$rc, "a dry run whose before-hook fails returns false");
+			is(scalar(deployment_lookup($env)), $count, "and writes no record either");
+		};
+
+		subtest "the local state copy is removed in every store" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'record test deploy');
+			$env->top->config->set('manifest_store', 'exodus');
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			my $state = $env->path('.genesis/manifests/'.$env->name.'-state.json');
+			my $manifest = $env->path('.genesis/manifests/'.$env->name.'.yml');
+			put_file($state, "{}\n");
+			put_file($manifest, "--- {}\n");
+			my ($rc) = $terminate->();
+			$env->top->config->set('manifest_store', 'hybrid');
+			ok($rc, "the terminate succeeds");
+			ok(!-f $state, "the local state copy is removed");
+			ok(-f $manifest, "the local manifest copy keeps its rule for an exodus store");
+			unlink $manifest;
+		};
 	};
 };
 
