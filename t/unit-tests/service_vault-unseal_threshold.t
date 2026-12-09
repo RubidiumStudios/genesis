@@ -129,6 +129,36 @@ subtest 'two stored keys are too few when the vault does not state its threshold
 	like($message, qr/Need at least 3, found 2/, 'since three is what the vault is taken to need');
 };
 
+# Three keys used to be taken as enough whatever the threshold was, so a
+# vault that needs five passed the check before the deploy and was then
+# left sealed after it.
+for my $count (3, 4) {
+	subtest "$count stored keys are too few for a vault whose threshold is five" => sub {
+		my ($ok, $message, $why, $counts) = fetch_with(
+			keys => [@KEYS[0 .. $count - 1]], status => {sealed => JSON::PP::false, t => 5, n => 5},
+		);
+		ok(!$ok, 'the keys are refused');
+		like($message, qr/Need at least 5, found $count/, 'naming the threshold and how many were found');
+		isnt($why // '', 'none', 'and not as though nothing were stored');
+		is_deeply($counts, {needed => 5, found => $count, reported => 1}, 'with both numbers for the caller');
+	};
+}
+
+subtest 'five stored keys are enough for a vault whose threshold is five' => sub {
+	my ($ok) = fetch_with(keys => [@KEYS[0..4]], status => {sealed => JSON::PP::false, t => 5, n => 5});
+	ok($ok, 'the keys are enough');
+};
+
+subtest 'three stored keys are enough when the vault does not state its threshold' => sub {
+	my ($ok, $message, $why, $counts) = fetch_with(keys => [@KEYS[0..2]], status => undef, status_rc => 1);
+	ok($ok, 'the keys are enough, since three is what the vault is taken to need');
+};
+
+subtest 'too few keys say when the threshold was assumed' => sub {
+	my (undef, undef, undef, $counts) = fetch_with(keys => [@KEYS[0..1]], status => undef, status_rc => 1);
+	is_deeply($counts, {needed => 3, found => 2, reported => 0}, 'the vault did not report the three');
+};
+
 # Typed shares were asked for by the threshold of the sealed node itself,
 # so they are already the right number, and asking the target again could
 # only get it wrong, for instance when that call fails for a moment.

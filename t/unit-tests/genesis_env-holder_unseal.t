@@ -437,11 +437,24 @@ subtest 'a dry run with no stored keys and a terminal warns about the real deplo
 subtest 'too few stored keys still stops the deploy, terminal or not' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
 	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, stored => {key1 => $SHARES[0], key2 => $SHARES[1]});
-	like($got->{pre_died}, qr/no unseal keys are available/, '_pre_deploy bails as it did');
-	like($got->{pre_died}, qr/at least the vault's unseal threshold/, 'saying how many keys are needed');
+	like($got->{pre_died}, qr/Cannot proceed with deployment/, '_pre_deploy bails as it did');
+	like($got->{pre_died}, qr/only 2 unseal keys are stored.*the vault needs 3/s, 'naming how many keys are stored and needed');
 	ok(!$got->{bosh_ran}, 'before BOSH runs');
 	ok(!mentions_a_share($got->{pre_died}.$got->{log}.$got->{terminal}), 'showing neither stored key');
 };
+
+for my $count (3, 4) {
+	subtest "$count stored keys stop the deploy of a vault whose threshold is five" => sub {
+		my $nodes = cluster(nodes => [@NODES], threshold => 5, open => [@NODES]);
+		my $got = after_deploy(cluster => $nodes, pre_deploy => 1,
+			stored => {map {("key".($_ + 1) => $SHARES[$_])} 0 .. $count - 1});
+		like($got->{pre_died}, qr/Cannot proceed with deployment/, '_pre_deploy bails');
+		like($got->{pre_died}, qr/only $count unseal keys are stored.*the vault needs 5/s, 'naming both numbers');
+		ok(!$got->{bosh_ran}, 'before BOSH runs');
+		is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+		ok(!mentions_a_share($got->{pre_died}.$got->{log}.$got->{terminal}), 'showing no stored key');
+	};
+}
 
 subtest 'two stored keys are enough for a vault whose threshold is two' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 2, open => [@NODES]);

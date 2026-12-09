@@ -2744,9 +2744,10 @@ B<Examples:>
 
 Fetches vault unseal keys from C<E<lt>secrets_mountE<gt>vault/seal/keys>
 and stores them at C<$self-E<gt>{unseal_keys}> for use by C<unseal>.
-At least 3 keys must be present, or fewer when the Vault reports a lower
-threshold in its seal status, which L</seal_threshold> reads while the Vault
-still answers. The keys are stored in a fixed order, with
+At least the Vault's threshold of keys must be present, which
+L</seal_threshold> reads from its seal status while the Vault still answers,
+whether that is fewer than three or more. A Vault that does not report a
+threshold is taken to need 3. The keys are stored in a fixed order, with
 C<key1> to C<keyN> in numeric order first and any other fields after them by
 name, so that every run offers them in the same order.
 
@@ -2760,11 +2761,15 @@ A Genesis environment object that provides the C<secrets_mount> method.
 
 =back
 
-B<Returns:> The list C<($success, $message, $why)>. C<$success> is C<1>
-on success or C<0> on failure. C<$message> is a human-readable status string.
-C<$why> is C<'none'> only when no keys are stored at all, which tells the
-caller that the Vault's key holders may still type their shares, and it is
-absent otherwise.
+B<Returns:> The list C<($success, $message, $why, $counts)>. C<$success> is
+C<1> on success or C<0> on failure. C<$message> is a human-readable status
+string. C<$why> is C<'none'> when no keys are stored at all, which tells the
+caller that the Vault's key holders may still type their shares, and
+C<'too-few'> when fewer keys are stored than the Vault needs. It is absent on
+success. With C<'too-few'>, C<$counts> is a hashref holding C<needed>, the
+number of keys the Vault needs, C<found>, the number stored, and
+C<reported>, which is C<1> when the Vault reported its threshold and C<0>
+when 3 was assumed.
 
 B<Examples:>
 
@@ -2778,6 +2783,8 @@ B<Examples:>
 
   my ($ok, $msg, $why) = $vault->fetch_unseal_keys($env);
   # Returns: (0, 'Vault unseal keys not found at ...', 'none') when nothing is stored
+  # Returns: (0, 'Insufficient unseal keys found at ...: Need at least 5, found 3',
+  #           'too-few', {needed => 5, found => 3, reported => 1})
 
 =head2 hold_typed_unseal_keys
 

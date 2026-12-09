@@ -5500,7 +5500,7 @@ sub _pre_deploy {
 	# Check if this deployment might affect the vault being used for secrets
 	if ($self->_deployment_may_affect_secrets_vault()) {
 		# Fetch vault unseal keys if available (for post-deploy unsealing)
-		my ($success, $message, $why) = $self->vault->fetch_unseal_keys($self);
+		my ($success, $message, $why, $counts) = $self->vault->fetch_unseal_keys($self);
 		my $none_stored = !$success && ($why // '') eq 'none';
 		if ($none_stored && $opts{'dry-run'}) {
 			# A dry run never restarts the vault, so no unseal follows it, and
@@ -5535,6 +5535,18 @@ sub _pre_deploy {
 				"its input and its output are one, so a deploy piped through #C{tee} ".
 				"has none.  Run the deploy from a terminal, without piping its output, ".
 				"with the key holders on hand to type their shares."
+			);
+		} elsif (!$success && ($why // '') eq 'too-few') {
+			debug("[[ERROR: >>%s", $message);
+			bail(
+				"Cannot proceed with deployment - vault unsealing may be required after ".
+				"deployment, but only %d unseal %s stored at #C{%svault/seal/keys}, and ".
+				"the vault needs %d%s.  Store at least %d keys there, as #C{key1} ".
+				"through #C{key%d}, and deploy again.",
+				$counts->{found}, $counts->{found} == 1 ? 'key is' : 'keys are', $self->secrets_mount,
+				$counts->{needed},
+				$counts->{reported} ? '' : " (it did not report its threshold, so 3 is assumed)",
+				$counts->{needed}, $counts->{needed}
 			);
 		} elsif (!$success) {
 			debug("[[ERROR: >>%s", $message);
