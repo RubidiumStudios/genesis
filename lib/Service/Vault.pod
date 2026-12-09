@@ -2840,6 +2840,7 @@ B<Examples:>
 
   my $state = $vault->seal_status();
   my $state = $vault->seal_status($node);
+  my $state = $vault->seal_status($node, $max_time);
 
 Reads a vault's seal status. With no C<$node>, it asks the target with
 C<safe vault status -format=json>, so the target's own address, TLS
@@ -2854,7 +2855,15 @@ B<Parameters:>
 
 =item $node
 
-Optional. One node's address, written as for L</unseal_nodes>.
+Optional. One node's address, written as for L</unseal_nodes>. Pass
+C<undef> to ask the target while giving C<$max_time>.
+
+=item $max_time
+
+Optional. The most seconds the request may take. A node's request is handed
+it as L</_node_request>'s own cap. For the target, the engine behind safe is
+handed it, rounded up to a tenth of a second, as C<VAULT_CLIENT_TIMEOUT> and
+C<BAO_CLIENT_TIMEOUT>, since its client otherwise waits sixty seconds.
 
 =back
 
@@ -2869,6 +2878,9 @@ B<Examples:>
 
   my $state = $vault->seal_status('10.0.0.6:443');
   # Returns: that node's status, or undef when it does not answer
+
+  my $state = $vault->seal_status(undef, 4.5);
+  # Returns: the target's status, or undef when it does not answer within 4.5s
 
 =head2 seal_threshold
 

@@ -6237,31 +6237,45 @@ sub _ask_holders_for_unseal_keys {
 # that does not answer yet says nothing about whether it is sealed.  Each
 # node, or the target for a single-node vault, is asked every few seconds
 # until every one has answered or one says it is sealed, within $limit
-# seconds of wall-clock time.  When no node answers in that time, the target
-# is asked once more, since it may be reachable where the nodes' own
-# addresses are not.  Returns the statuses that came back, in node order,
-# which is none at all when nothing answered.
+# seconds of wall-clock time.  Every request is capped at the time left, so
+# a node that holds a request cannot stretch the wait past the bound.  While
+# no node has answered, the target is asked in each round as well, since it
+# may be reachable where the nodes' own addresses are not, and its status
+# stands in for theirs when none of them answers in time.  A bound of zero
+# still makes one round, with each request allowed its usual time.  Returns
+# the statuses that came back, in node order, which is none at all when
+# nothing answered.
 sub _await_secrets_vault_seal_status {
 	my ($self, $limit, @nodes) = @_;
 	my $vault = $self->vault;
 	my $deadline = $vault->_now + $limit;
+	# The time a request may take, or undef when too little is left to start
+	# one.  Under a tenth of a second counts as none, as in unseal_nodes.
+	my $time = sub {
+		return 10 unless $limit > 0;
+		my $left = List::Util::min(10, $deadline - $vault->_now);
+		return $left >= 0.1 ? $left : undef;
+	};
 	my @asked = @nodes ? @nodes : (undef);
-	my %answer;
+	my (%answer, $target);
 	while (1) {
 		for my $i (grep {!$answer{$_}} 0 .. $#asked) {
-			my $state = $vault->seal_status($asked[$i]);
+			my $cap = $time->() // last;
+			my $state = $vault->seal_status($asked[$i], $cap);
 			$answer{$i} = $state if $state;
 		}
+		if (@nodes && !%answer) {
+			my $cap = $time->();
+			$target = $vault->seal_status(undef, $cap) // $target if defined($cap);
+		}
 		last if scalar(CORE::keys(%answer)) == @asked || grep {$_->{sealed}} values(%answer);
+		last if !%answer && $target && $target->{sealed};
 		my $left = $deadline - $vault->_now;
 		last if $left <= 0;
 		$vault->_pause(List::Util::min(3, $left));
 	}
 	my @states = map {$answer{$_}} sort {$a <=> $b} CORE::keys(%answer);
-	if (!@states && @nodes) {
-		my $state = $vault->seal_status;
-		push @states, $state if $state;
-	}
+	push @states, $target if !@states && $target;
 	return @states;
 }
 

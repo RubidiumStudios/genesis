@@ -1740,15 +1740,28 @@ sub drop_unseal_keys {
 # settings, and namespace apply.  `vault status` exits 2 for a sealed vault
 # and still prints its status, so the exit code is not consulted.  With a
 # node, given as for unseal_nodes, it asks that node's own sys/seal-status.
-# The status holds no secret.  Returns the decoded status, or undef when the
+# The status holds no secret.  An optional $max_time caps the request in
+# seconds: a node's request is handed it as _node_request's own cap, and
+# the engine behind safe is handed it as its client timeout, which it reads
+# from VAULT_CLIENT_TIMEOUT, or BAO_CLIENT_TIMEOUT for OpenBao, and which is
+# otherwise sixty seconds.  Returns the decoded status, or undef when the
 # vault did not answer with one.
 sub seal_status {
-	my ($self, $node) = @_;
+	my ($self, $node, $max_time) = @_;
 	my $state;
 	if (defined($node)) {
-		$state = $self->_node_request($node, 'GET', 'sys/seal-status');
+		$state = $self->_node_request($node, 'GET', 'sys/seal-status', undef, $max_time);
 	} else {
-		my ($out) = $self->query({output => 'reveal', stderr => 0}, 'vault', 'status', '-format=json');
+		my %timeout;
+		if (defined($max_time) && $max_time > 0) {
+			# Rounded up to a tenth of a second, as _node_request rounds.
+			my $timeout = sprintf('%.1fs', max(1, POSIX::ceil($max_time * 10 - 1e-9)) / 10);
+			%timeout = (VAULT_CLIENT_TIMEOUT => $timeout, BAO_CLIENT_TIMEOUT => $timeout);
+		}
+		my ($out) = $self->query(
+			{output => 'reveal', stderr => 0, env => {%timeout}},
+			'vault', 'status', '-format=json'
+		);
 		$state = eval {decode_json($out // '')};
 	}
 	return (CORE::ref($state) eq 'HASH' && exists($state->{sealed})) ? $state : undef;

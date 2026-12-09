@@ -105,7 +105,7 @@ sub after_deploy {
 		$vault->{unseal_keys} = [@SHARES[0..2]] if $opts{keys_stored};
 	}
 
-	my (@prompts, @handed, %registered_at_prompt, $keys_during_unseal);
+	my (@prompts, @handed, %registered_at_prompt, $keys_during_unseal, %caps, $deadline_of);
 	my ($log, $stderr, $stdout);
 	my ($rc, $died, $pre_died, $pre_state, $bosh_ran, $started, $finished);
 	# A node BOSH has just restarted may not answer its first few seal-status
@@ -149,13 +149,22 @@ sub after_deploy {
 		};
 		my $clock = 1000;
 		$started = $clock;
+		my $limit = $ENV{GENESIS_VAULT_LEADER_WAIT} // 90;
+		$deadline_of = sub { $started + $limit };
 		local *Service::Vault::_now = sub { $clock };
 		local *Service::Vault::_pause = sub { $clock += $_[1] };
 		local *Service::Vault::_node_request = sub {
-			my ($self, $node, $method, $path, $payload) = @_;
+			my ($self, $node, $method, $path, $payload, $max_time) = @_;
 			my $n = $nodes->{$node} or return wantarray ? (undef, 'unreachable') : undef;
 			my $reply;
 			if ($path eq 'sys/seal-status' && $silent->($node)) {
+				# A node that never answers holds each request for as long as
+				# it is allowed, which is ten seconds unless capped.
+				if ($opts{slow_silence}) {
+					my $time = (defined($max_time) && $max_time > 0) ? $max_time : 10;
+					push @{$caps{$node}}, [$time, $deadline_of->() - $clock];
+					$clock += $time;
+				}
 				return wantarray ? (undef, 'connection refused') : undef;
 			} elsif ($path eq 'sys/seal-status') {
 				$reply = state_of($n);
@@ -188,7 +197,16 @@ sub after_deploy {
 				return $n->{sealed} ? ('unseal failed', 1, '') : ('Vault is now unsealed', 0, '');
 			}
 			if (grep {$_ eq 'vault'} @args) {
-				return ('', 2, 'connection refused') if $silent->('target');
+				if ($silent->('target')) {
+					# The engine's client gives up after VAULT_CLIENT_TIMEOUT,
+					# which is sixty seconds unless set.
+					if ($opts{slow_silence}) {
+						my ($time) = (($o->{env} // {})->{VAULT_CLIENT_TIMEOUT} // '60s') =~ /^([0-9.]+)s?$/;
+						push @{$caps{target}}, [$time, $deadline_of->() - $clock];
+						$clock += $time;
+					}
+					return ('', 2, 'connection refused');
+				}
 				return (encode_json(state_of($n)), $n->{sealed} ? 2 : 0, '');
 			}
 			return (join("\n", map {
@@ -221,7 +239,7 @@ sub after_deploy {
 		rc => $rc, died => $died, prompts => \@prompts, handed => \@handed,
 		registered => \%registered_at_prompt, keys_during_unseal => $keys_during_unseal,
 		keys_after => $vault->{unseal_keys}, log => $log, terminal => $stderr.$stdout,
-		waited => ($finished // 0) - ($started // 0),
+		waited => ($finished // 0) - ($started // 0), caps => \%caps,
 	};
 }
 
@@ -381,6 +399,30 @@ subtest 'a vault that never answers ends the deploy with a clear message' => sub
 	like($got->{died}, qr/re-run this deploy/i, 'and what to do next');
 	cmp_ok($got->{waited}, '>=', 30, 'after waiting for the vault');
 	cmp_ok($got->{waited}, '<=', 33, 'for no longer than the bound');
+};
+
+# A node that never answers holds a request for as long as it is allowed,
+# and the target's engine client holds one for sixty seconds unless told
+# otherwise.  Each request is capped at the time left, so the whole wait,
+# the target included, stays within the bound.
+subtest 'a wait on nodes that hold every request stays within the bound' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 45;
+	my $nodes = cluster(nodes => [@NODES], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, silent_for => 1_000_000, slow_silence => 1);
+	like($got->{died}, qr/did not answer within 45s/i, 'the deploy stops, saying the vault never answered');
+	cmp_ok($got->{waited}, '>=', 44, 'after waiting for the vault');
+	cmp_ok($got->{waited}, '<=', 45.1, 'for no longer than the bound');
+	ok(scalar(@{$got->{caps}{target} // []}), 'the target was asked as well');
+	my @over = grep {$_->[0] > $_->[1] + 0.1} map {@$_} values %{$got->{caps}};
+	is(scalar(@over), 0, 'and no request was allowed more than the time left');
+};
+
+subtest 'a single-node vault that holds every request is waited on within the bound' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 30;
+	my $nodes = cluster(nodes => [$NODES[0]], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, nodes => [], silent_for => 1_000_000, slow_silence => 1);
+	like($got->{died}, qr/did not answer within 30s/i, 'the deploy stops, saying the vault never answered');
+	cmp_ok($got->{waited}, '<=', 30.1, 'after no longer than the bound');
 };
 
 # --yes means that the run asks nothing, terminal or not.
