@@ -304,6 +304,29 @@ subtest 'a half-finished unseal from an earlier attempt is reset first' => sub {
 	ok($bodies[0]{reset}, 'the first thing sent is a reset of the stale progress');
 };
 
+# Only a node that judged a full round and turned it down shows that a key
+# is wrong, and the caller words its advice from that.
+subtest 'a node that turns down a full round is marked as rejecting it' => sub {
+	my %nodes = (
+		'10.0.0.5' => sealed_node(accepts => []),
+		'10.0.0.6' => sealed_node(down => 1),
+		'10.0.0.7' => sealed_node(errors_first => 99),
+	);
+	my ($results) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => [@KEYS[0..2]])->unseal_nodes(qw/10.0.0.5 10.0.0.6 10.0.0.7/)
+	});
+	my %by = map {$_->{address} => $_} @$results;
+	ok($by{'10.0.0.5'}{rejected}, 'a node that judged the round wrong is marked');
+	ok(!$by{'10.0.0.6'}{rejected}, 'an unreachable node is not');
+	ok(!$by{'10.0.0.7'}{rejected}, 'nor is a node that refused keys before the round was complete');
+
+	%nodes = ('10.0.0.5' => sealed_node(accepts => [@KEYS[1..4]]));
+	($results) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => ['c3RhbGUta2V5', @KEYS[1..4]])->unseal_nodes('10.0.0.5')
+	});
+	ok($results->[0]{unsealed} && !$results->[0]{rejected}, 'and a node that opened with a later round is not');
+};
+
 subtest 'nodes that are already open, unreachable, or short of keys' => sub {
 	my %nodes = (
 		'10.0.0.5' => sealed_node(sealed => 0),

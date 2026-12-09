@@ -6101,10 +6101,10 @@ sub _ensure_vault_ready_for_exodus {
 	# wrong share is found out only once the vault has the threshold, and
 	# nobody can tell which share it was, so while a node is still sealed the
 	# holders may enter their shares again, up to three times in all.
-	my ($status, $attempts) = (undef, 3);
+	my ($status, $attempts, $rejected) = (undef, 3, 0);
 	for my $attempt (1 .. $attempts) {
 		my ($typed, $stopped) = $self->_ask_holders_for_unseal_keys(
-			{attempt => $attempt, attempts => $attempts, noprompt => $noprompt}, @nodes
+			{attempt => $attempt, attempts => $attempts, noprompt => $noprompt, rejected => $rejected}, @nodes
 		);
 		# The holders declined, or the vault cannot say how many shares it
 		# needs.  No key can arrive, so nothing is tried and nothing waits.
@@ -6133,8 +6133,14 @@ sub _ensure_vault_ready_for_exodus {
 		}
 		# Typed shares were asked for because some node was sealed, and the
 		# target answering ok says nothing about the nodes behind it.
-		$status = $self->_unseal_secrets_vault_cluster(@nodes)
-			if $cluster && ($status ne 'ok' || $typed);
+		if ($cluster && ($status ne 'ok' || $typed)) {
+			($status, my $outcome) = $self->_unseal_secrets_vault_cluster(@nodes);
+			# Only a node that judged the full set of shares and turned it down
+			# shows that one was wrong.
+			$rejected = (grep {$_->{rejected}} @{$outcome->{nodes} // []}) ? 1 : 0;
+		} else {
+			$rejected = 0;
+		}
 		$self->vault->drop_unseal_keys if $typed;
 		last unless $typed && $status ne 'ok';
 	}
@@ -6202,9 +6208,14 @@ sub _ask_holders_for_unseal_keys {
 
 	if (($opts->{attempt} // 1) > 1) {
 		warning(
-			"The vault is still sealed after the shares were used, so at least ".
-			"one of them was wrong.  The key holders may each enter their share ".
-			"again, for attempt %d of %d.  An empty answer stops the asking.",
+			"The vault is still sealed after the shares were used.  %s  The key ".
+			"holders may each enter their share again, for attempt %d of %d.  An ".
+			"empty answer stops the asking.",
+			$opts->{rejected}
+				? "A node judged the full set of shares and turned it down, so at ".
+				  "least one of them was wrong."
+				: "That can mean that at least one share was wrong, or that a node ".
+				  "was not ready for them.",
 			$opts->{attempt}, $opts->{attempts} // $opts->{attempt}
 		);
 	} else {
@@ -6326,7 +6337,8 @@ sub _unseal_secrets_vault_cluster {
 			$limit, $outcome->{open}, scalar(@nodes)
 		);
 	}
-	return $vault->status;
+	my $status = $vault->status;
+	return wantarray ? ($status, $outcome) : $status;
 }
 
 # }}}

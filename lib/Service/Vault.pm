@@ -2005,6 +2005,9 @@ sub unseal_nodes {
 			$opened = $state && exists($state->{sealed}) && !$state->{sealed};
 			$failure = $problem unless $state;
 		}
+		# A node that judged a full round and turned it down has shown that a
+		# key in that round is wrong, which nothing else here can show.
+		$result->{rejected} = 1 if !$opened && %{$failed->{$node} // {}};
 		@$result{qw/unsealed message/} = $opened
 			? (1, 'unsealed')
 			: (0, $failure // ($cut_short

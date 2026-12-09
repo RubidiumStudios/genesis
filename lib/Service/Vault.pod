@@ -3033,7 +3033,11 @@ C<unsealed> (C<1> or C<0>), and C<message>, which says whether the node was
 already unsealed, was unsealed, was unreachable, presented a certificate that
 failed verification, refused to reset, stopped answering, was not reached
 before the deadline, stayed sealed through every combination of keys, needed
-more keys than were fetched, or had no keys fetched at all.
+more keys than were fetched, or had no keys fetched at all. A node that stays
+sealed after judging at least one full round of keys and turning it down,
+in this pass or an earlier one, also carries C<rejected> set to C<1>. Only
+such a node shows that a key is wrong, since a round cut short or a node
+that never answered says nothing about the keys.
 
 B<Examples:>
 

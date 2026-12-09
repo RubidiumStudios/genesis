@@ -113,10 +113,13 @@ sub after_deploy {
 	my %silent;
 	my $silent = sub {
 		my ($who) = @_;
+		my $calls = $silent{$who}++;
+		# A node may also answer its first few calls and then stop.
+		return 1 if $who ne 'target' && defined($opts{node_silent_after}) && $calls >= $opts{node_silent_after};
 		my $for = $who eq 'target'
 			? $opts{target_silent_for} // $opts{silent_for}
 			: $opts{node_silent_for} // $opts{silent_for};
-		return ($silent{$who}++ < ($for // 0));
+		return ($calls < ($for // 0));
 	};
 	{
 		no warnings 'redefine';
@@ -352,6 +355,8 @@ subtest 'a wrong share on a cluster lets the key holders enter their shares agai
 	is($got->{died}, '', 'nothing bails');
 	is(scalar(@{$got->{prompts}}), 4, 'the threshold of shares is asked for a second time');
 	like($got->{terminal}, qr/still sealed.*again/is, 'and the holders are told why');
+	like($got->{terminal}, qr/turned it down, so at least one of them was wrong/is,
+		'which is that a node judged the full set and turned it down');
 	ok(!(grep {$_->{sealed}} values %$nodes), 'every node is unsealed with the second set');
 	is($got->{rc}, 1, 'the vault is ready for the exodus write');
 	ok(!@{$got->{keys_after} // []}, 'and no share is held afterwards');
@@ -365,6 +370,19 @@ subtest 'a wrong share on a single node lets the key holders enter their shares 
 	is(scalar(@{$got->{prompts}}), 4, 'the threshold of shares is asked for a second time');
 	is($got->{rc}, 1, 'and the vault is ready');
 	is_deeply($got->{handed}[-1], [@SHARES[0..1]], 'safe unseal is handed the second set');
+	like($got->{terminal}, qr/still sealed.*can mean that at least one share was wrong/is,
+		'and the holders are told what the sealed vault can mean');
+	unlike($got->{terminal}, qr/so at least one of them was wrong/i,
+		'since safe does not say whether the vault judged the shares');
+};
+
+# Shares that never reached a node say nothing about whether they were right.
+subtest 'shares that no node judged are not called wrong' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..1]], node_silent_after => 1);
+	cmp_ok(scalar(@{$got->{prompts}}), '>=', 3, 'the holders are asked again, since the vault is still sealed');
+	unlike($got->{terminal}, qr/so at least one of them was wrong/i, 'without being told that a share was wrong');
+	like($got->{terminal}, qr/not ready for them/i, 'but that a node may not have been ready for them');
 };
 
 subtest 'the key holders are asked again only a bounded number of times' => sub {
