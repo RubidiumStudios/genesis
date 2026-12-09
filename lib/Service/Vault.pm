@@ -1694,6 +1694,29 @@ sub fetch_unseal_keys {
 }
 
 # }}}
+# seal_status - the target's seal status, as `vault status` reports it {{{
+#
+# Asks through safe, so the target's own address, TLS settings, and
+# namespace apply.  `vault status` exits 2 for a sealed vault and still
+# prints its status, so the exit code is not consulted.  The status holds
+# no secret.  Returns the decoded status, or undef when the vault did not
+# answer with one.
+sub seal_status {
+	my ($self) = @_;
+	my ($out) = $self->query({output => 'reveal', stderr => 0}, 'vault', 'status', '-format=json');
+	my $state = eval {decode_json($out // '')};
+	return (CORE::ref($state) eq 'HASH' && exists($state->{sealed})) ? $state : undef;
+}
+
+# }}}
+# seal_threshold - how many unseal keys the vault needs {{{
+sub seal_threshold {
+	my ($self) = @_;
+	my $t = (($self->seal_status // {})->{t}) // '';
+	return $t =~ /^[1-9][0-9]*$/ ? $t + 0 : undef;
+}
+
+# }}}
 # unseal - unseal the vault using stored unseal keys {{{
 sub unseal {
 	my $self = shift;
@@ -1703,14 +1726,19 @@ sub unseal {
 		return ("No unseal keys available", 1, "fetch_unseal_keys() must be called first");
 	}
 
-	# Check if we have at least 3 keys (required by safe unseal)
-	unless (@{$self->{unseal_keys}} >= 3) {
-		return ("Insufficient unseal keys available", 1, sprintf("safe unseal requires 3 keys, but only %d available", scalar(@{$self->{unseal_keys}})));
+	# safe unseal reads the vault's threshold and asks for that many keys, so
+	# exactly that many are handed to it.  A vault that does not say is
+	# handed three, which is what safe's default of five keys needs.
+	my $threshold = $self->seal_threshold // 3;
+	unless (@{$self->{unseal_keys}} >= $threshold) {
+		return ("Insufficient unseal keys available", 1, sprintf(
+			"the vault needs %d unseal keys, but only %d are available",
+			$threshold, scalar(@{$self->{unseal_keys}})
+		));
 	}
 
 	# Use safe unseal which unseals all vault instances in the cluster
-	# safe unseal expects exactly 3 keys, so take the first 3
-	my @keys_to_use = @{$self->{unseal_keys}}[0..2];
+	my @keys_to_use = @{$self->{unseal_keys}}[0 .. $threshold - 1];
 	my $keys_input = join("\n", @keys_to_use) . "\n";
 
 	# Use the stdin option with query to pass keys to safe unseal.  safe's
@@ -1733,7 +1761,7 @@ sub unseal {
 			return ($self->_redact_unseal_keys($out), 0, '');
 		}
 
-		$self->_log_unseal_keys_for_recovery(sprintf("[Attempt %s] ", $tries));
+		$self->_log_unseal_keys_for_recovery(sprintf("[Attempt %s] ", $tries), sprintf(" (first %d used)", $threshold));
 		$self->_pause(2) if $tries < $max_tries; # nothing to wait for before giving up
 	}
 

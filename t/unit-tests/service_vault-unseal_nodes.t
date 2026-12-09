@@ -526,9 +526,11 @@ subtest "a failed single-target unseal conceals safe's words, and logs the keys 
 	# A stand-in safe that echoes the first key it reads on both stdout and
 	# stderr, and fails.  It runs through the real query and run, so this
 	# covers what run() writes to the trace, not just what unseal returns.
+	# Asked for the vault's status, it fails without reading anything, so
+	# the threshold falls back to three.
 	my $dir = tempdir(CLEANUP => 1);
 	open my $fh, '>', "$dir/safe" or die $!;
-	print $fh "#!/bin/sh\nread k\necho \"Key #1: \$k\"\necho \"unseal failed for key \$k\" >&2\nexit 1\n";
+	print $fh "#!/bin/sh\n[ \"\$1\" = vault ] && exit 1\nread k\necho \"Key #1: \$k\"\necho \"unseal failed for key \$k\" >&2\nexit 1\n";
 	close $fh;
 	chmod 0755, "$dir/safe";
 
@@ -551,7 +553,7 @@ subtest "a failed single-target unseal conceals safe's words, and logs the keys 
 	like($stderr, qr/\d+b of concealed stderr/, 'the trace notes the stderr it concealed');
 	unlike($stderr, qr/unseal failed for key \Q$KEYS[0]\E/, "safe's own words about a key are not in the trace");
 	# The break glass: the unseal has failed, so the keys are logged.
-	like($stderr, qr/all available keys \(first three used\):.*\Q$KEYS[0]\E.*\Q$KEYS[-1]\E/s,
+	like($stderr, qr/all available keys \(first 3 used\):.*\Q$KEYS[0]\E.*\Q$KEYS[-1]\E/s,
 		'every key is in the trace, under the line that says the unseal failed');
 	ok(!mentions_a_key(join("\n", grep {defined} @result)), 'no key in the returned output or error');
 	like($result[2], qr/unseal failed for key <redacted>/, 'a key that safe echoed is replaced, not dropped');

@@ -1,0 +1,101 @@
+#!/usr/bin/env perl
+# safe unseal asks the vault how many keys it needs and reads that many.
+#
+# Genesis handed it the first three keys it held, whatever the vault's
+# threshold was.  A vault that needs five could never be unsealed that
+# way, and one that needs two was refused outright when fewer than three
+# keys were held.  unseal now reads the threshold from the vault's seal
+# status and hands safe exactly that many keys, falling back to three
+# only when the vault does not say.
+use strict;
+use warnings;
+no warnings 'once';
+
+use lib 't';
+use lib 'lib';
+use helper;
+use Test::More;
+use JSON::PP qw/encode_json/;
+
+use_ok 'Service::Vault';
+
+$ENV{GENESIS_OUTPUT_COLUMNS} = 200;
+$ENV{NOCOLOR} = 1;
+
+my @KEYS = map {"threshold-test-key-$_"} 1..5;
+
+# Runs unseal against a stand-in safe.  `safe vault status -format=json`
+# answers with $status (a hashref, or a plain string that is not JSON),
+# and `safe unseal` records the lines it was handed on stdin.
+sub unseal_with {
+	my (%args) = @_;
+	my $vault = Service::Vault->new('https://10.0.0.5', 'ops', 1, '', 1, '/secret/');
+	$vault->{unseal_keys} = [@{$args{keys} // \@KEYS}];
+
+	my (@handed, @asked);
+	no warnings 'redefine';
+	local *Service::Vault::_pause = sub { };
+	local *Service::Vault::query = sub {
+		my ($self, @args) = @_;
+		my $opts = ref($args[0]) eq 'HASH' ? shift(@args) : {};
+		push @asked, join(' ', grep {!ref($_)} @args);
+		if (grep {$_ eq 'unseal'} @args) {
+			push @handed, [grep {length} split(/\n/, $opts->{stdin} // '')];
+			return ('Vault is now unsealed', 0, '');
+		}
+		if (grep {$_ eq 'status'} @args) {
+			my $status = $args{status};
+			return (ref($status) ? encode_json($status) : ($status // ''), $args{status_rc} // 2, '');
+		}
+		return ('', 1, 'unexpected safe command');
+	};
+	use warnings 'redefine';
+
+	my @result = $vault->unseal;
+	return (\@result, \@handed, \@asked);
+}
+
+subtest 'a vault that needs five keys is handed five' => sub {
+	my ($result, $handed) = unseal_with(status => {sealed => JSON::PP::true, t => 5, n => 5});
+	is($result->[1], 0, 'the unseal succeeds');
+	is(scalar(@$handed), 1, 'safe unseal ran once');
+	is_deeply($handed->[0], [@KEYS[0..4]], 'with all five keys, in order');
+};
+
+subtest 'a vault that needs two keys is handed two' => sub {
+	my ($result, $handed) = unseal_with(status => {sealed => JSON::PP::true, t => 2, n => 3});
+	is($result->[1], 0, 'the unseal succeeds');
+	is_deeply($handed->[0], [@KEYS[0..1]], 'with the first two keys only');
+};
+
+subtest 'two keys are enough for a vault whose threshold is two' => sub {
+	my ($result, $handed) = unseal_with(
+		keys => [@KEYS[0..1]], status => {sealed => JSON::PP::true, t => 2, n => 2},
+	);
+	is($result->[1], 0, 'the unseal is not refused for holding fewer than three keys');
+	is_deeply($handed->[0], [@KEYS[0..1]], 'and both keys are handed over');
+};
+
+subtest 'fewer keys than the threshold is refused before safe runs' => sub {
+	my ($result, $handed) = unseal_with(
+		keys => [@KEYS[0..2]], status => {sealed => JSON::PP::true, t => 4, n => 5},
+	);
+	ok($result->[1], 'the unseal fails');
+	like($result->[2], qr/needs 4 .*only 3/i, 'naming the threshold and how many keys are held');
+	is(scalar(@$handed), 0, 'and safe unseal never runs');
+};
+
+subtest 'a vault that does not state its threshold is handed three, as before' => sub {
+	my ($result, $handed) = unseal_with(status => 'not json at all', status_rc => 1);
+	is($result->[1], 0, 'the unseal succeeds');
+	is_deeply($handed->[0], [@KEYS[0..2]], 'with the first three keys');
+};
+
+subtest 'no key is ever an argument to safe' => sub {
+	my (undef, undef, $asked) = unseal_with(status => {sealed => JSON::PP::true, t => 5});
+	for my $key (@KEYS) {
+		ok(!(grep {index($_, $key) >= 0} @$asked), "key $key is never on a command line");
+	}
+};
+
+done_testing;

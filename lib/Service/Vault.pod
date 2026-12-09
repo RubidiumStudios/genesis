@@ -2771,14 +2771,48 @@ B<Examples:>
   }
   # Returns: (1, 'Successfully fetched vault unseal keys from ...')
 
+=head2 seal_status
+
+  my $state = $vault->seal_status();
+
+Reads the target's seal status with C<safe vault status -format=json>, so the
+target's own address, TLS settings, and namespace apply. C<vault status> exits
+with 2 for a sealed vault and still prints its status, so the exit code is not
+consulted. The status holds no secret, and its output is traced.
+
+B<Returns:> The decoded status as a hashref, with C<sealed>, C<t> (the
+threshold), C<n>, and C<progress> among its keys, or C<undef> when the vault
+did not answer with a status.
+
+B<Examples:>
+
+  my $state = $vault->seal_status();
+  # Returns: {sealed => 1, t => 3, n => 5, progress => 0, ...}
+
+=head2 seal_threshold
+
+  my $threshold = $vault->seal_threshold();
+
+Returns how many unseal keys the vault needs, from L</seal_status>.
+
+B<Returns:> A positive whole number, or C<undef> when the vault did not say.
+
+B<Examples:>
+
+  my $threshold = $vault->seal_threshold() // 3;
+  # Returns: 3 for a vault initialized with five keys and a threshold of three
+
 =head2 unseal
 
   my ($out, $rc, $err) = $vault->unseal();
 
 Unseals the vault cluster using the unseal keys previously fetched by
-C<fetch_unseal_keys>. Uses the first three stored keys (as required by
-C<safe unseal>). Retries up to three times on failure, pausing briefly
-between attempts but not after the last one.
+C<fetch_unseal_keys>. C<safe unseal> reads the vault's threshold and asks for
+that many keys, so this reads the same threshold with L</seal_threshold> and
+hands over exactly that many, the first ones held. A vault that does not
+state its threshold is handed three. Holding fewer keys than the threshold
+is an error, and C<safe> is not run. Retries up to three times on failure,
+pausing briefly between attempts but not after the last one.
 
 Returns immediately with success if the vault is already unsealed.
 
@@ -3121,9 +3155,10 @@ far short of a quorum a cluster fell.
 =item $used
 
 Optional. A note on which keys were used, set after "all available keys".
-It defaults to C< (first three used)>, which is what C<safe unseal> is
-handed; the cluster unseal passes the empty string, since it offers each
-node the keys one at a time.
+It defaults to C< (first three used)>. L</unseal> passes the number it
+handed C<safe unseal>, which is the vault's threshold, and the cluster
+unseal passes the empty string, since it offers each node the keys one at a
+time.
 
 =back
 
