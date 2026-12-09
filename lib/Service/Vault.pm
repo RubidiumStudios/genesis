@@ -1691,8 +1691,12 @@ sub fetch_unseal_keys {
 	return (0, "Vault unseal keys not found at #C{$keys_path}", 'none')
 		unless ($key_count);
 
-	return (0, "Insufficient unseal keys found at #C{$keys_path}: Need at least 3, found $key_count")
-		unless $key_count >= 3;
+	# Fewer than three keys are enough for a vault whose threshold is lower,
+	# which its seal status says while it still answers, before the deploy.
+	# A vault that does not say is taken to need three, as before.
+	my $needed = $key_count < 3 ? ($self->seal_threshold // 3) : 3;
+	return (0, "Insufficient unseal keys found at #C{$keys_path}: Need at least $needed, found $key_count")
+		unless $key_count >= $needed;
 
 	return (1, sprintf("Successfully fetched vault unseal keys from #C{%s}", $keys_path));
 }

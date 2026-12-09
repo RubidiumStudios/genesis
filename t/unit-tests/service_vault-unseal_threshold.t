@@ -91,6 +91,43 @@ subtest 'a vault that does not state its threshold is handed three, as before' =
 	is_deeply($handed->[0], [@KEYS[0..2]], 'with the first three keys');
 };
 
+# fetch_unseal_keys runs before a deploy, while the vault still answers,
+# so it can ask how many keys the vault needs rather than assume three.
+sub fetch_with {
+	my (%args) = @_;
+	my $vault = Service::Vault->new('https://10.0.0.5', 'ops', 1, '', 1, '/secret/');
+	my $env = bless {}, 'Test::ThresholdEnv';
+	no warnings 'redefine';
+	local *Test::ThresholdEnv::secrets_mount = sub { '/secret/' };
+	local *Service::Vault::get = sub { return {map {("key".($_ + 1) => $args{keys}[$_])} 0 .. $#{$args{keys}}} };
+	local *Service::Vault::query = sub {
+		my ($self, @args) = @_;
+		shift(@args) if ref($args[0]) eq 'HASH';
+		return (ref($args{status}) ? encode_json($args{status}) : '', $args{status_rc} // 2, '')
+			if grep {$_ eq 'status'} @args;
+		return ('', 1, 'unexpected safe command');
+	};
+	use warnings 'redefine';
+	return $vault->fetch_unseal_keys($env);
+}
+
+subtest 'two stored keys are fetched for a vault whose threshold is two' => sub {
+	my ($ok, $message) = fetch_with(keys => [@KEYS[0..1]], status => {sealed => JSON::PP::false, t => 2, n => 3});
+	ok($ok, 'the keys are enough');
+};
+
+subtest 'two stored keys are too few for a vault whose threshold is three' => sub {
+	my ($ok, $message) = fetch_with(keys => [@KEYS[0..1]], status => {sealed => JSON::PP::false, t => 3, n => 5});
+	ok(!$ok, 'the keys are refused');
+	like($message, qr/Need at least 3, found 2/, 'naming the threshold and how many were found');
+};
+
+subtest 'two stored keys are too few when the vault does not state its threshold' => sub {
+	my ($ok, $message) = fetch_with(keys => [@KEYS[0..1]], status => undef, status_rc => 1);
+	ok(!$ok, 'the keys are refused');
+	like($message, qr/Need at least 3, found 2/, 'since three is what the vault is taken to need');
+};
+
 subtest 'no key is ever an argument to safe' => sub {
 	my (undef, undef, $asked) = unseal_with(status => {sealed => JSON::PP::true, t => 5});
 	for my $key (@KEYS) {

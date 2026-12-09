@@ -398,8 +398,19 @@ subtest 'too few stored keys still stops the deploy, terminal or not' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
 	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, stored => {key1 => $SHARES[0], key2 => $SHARES[1]});
 	like($got->{pre_died}, qr/no unseal keys are available/, '_pre_deploy bails as it did');
+	like($got->{pre_died}, qr/at least the vault's unseal threshold/, 'saying how many keys are needed');
 	ok(!$got->{bosh_ran}, 'before BOSH runs');
 	ok(!mentions_a_share($got->{pre_died}.$got->{log}.$got->{terminal}), 'showing neither stored key');
+};
+
+subtest 'two stored keys are enough for a vault whose threshold is two' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, stored => {key1 => $SHARES[0], key2 => $SHARES[1]});
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok($got->{bosh_ran}, 'so BOSH runs');
+	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked after BOSH');
+	ok(!(grep {$_->{sealed}} values %$nodes), 'and the two stored keys unseal every node');
+	is($got->{rc}, 1, 'the vault is ready for the exodus write');
 };
 
 subtest 'stored keys: nothing changes' => sub {

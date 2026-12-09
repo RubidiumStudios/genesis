@@ -2744,7 +2744,9 @@ B<Examples:>
 
 Fetches vault unseal keys from C<E<lt>secrets_mountE<gt>vault/seal/keys>
 and stores them at C<$self-E<gt>{unseal_keys}> for use by C<unseal>.
-At least 3 keys must be present. The keys are stored in a fixed order, with
+At least 3 keys must be present, or fewer when the Vault reports a lower
+threshold in its seal status, which L</seal_threshold> reads while the Vault
+still answers. The keys are stored in a fixed order, with
 C<key1> to C<keyN> in numeric order first and any other fields after them by
 name, so that every run offers them in the same order.
 

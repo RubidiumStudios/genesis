@@ -5542,7 +5542,7 @@ sub _pre_deploy {
 				"Cannot proceed with deployment - vault unsealing will be required after deployment ".
 				"but no unseal keys are available. Please ensure unseal keys are stored at:\n".
 				"[[  >>#C{%s}vault/seal/keys:key[1-N]\n".
-				"#Ki(where N is 3 or greater, normally 5)",
+				"#Ki(where N is at least the vault's unseal threshold, or 3 when the vault does not report one)",
 				$self->secrets_mount
 			);
 		} else {
