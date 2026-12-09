@@ -1585,7 +1585,7 @@ EOH
 		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
 
 	subtest "a kept terminate, and what has happened since" => sub {
-		plan tests => 5;
+		plan tests => 8;
 
 		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
 			plan tests => 6;
@@ -1694,6 +1694,55 @@ EOH
 			ok(!-d $pending_dir, "the kept terminate is discarded");
 			ok($exodus_left->(), "the exodus data is untouched");
 			ok(-f $local_copy->('-state.json'), "and the local state copy is kept");
+		};
+
+		subtest "a kept terminate cut short after the delete has its clean-up finished" => sub {
+			plan tests => 7;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			reset_secrets($env);
+			$kept_terminate->(result => 'post-failed', error => $cut_short);
+			my $count = scalar(deployment_lookup($env));
+			ok($has_secret->('test_cred', 'password'), "the generated secrets are there to begin with");
+			my ($rc, $out, $err) = $terminate->(secrets => 1);
+			diag("terminate died: $err") if $err;
+			ok($rc, "the terminate succeeds");
+			ok(!$has_secret->('test_cred', 'password'), "once it has removed the generated secrets");
+			ok($has_secret->('super_secrets', 'password'), "and kept the user-provided ones, as it was asked");
+			is(scalar(deployment_lookup($env)), $count + 1, "the kept record is written");
+			is($newest->()->result, 'post-failed', "as it was kept");
+			ok(!-d $pending_dir, "and nothing is left kept");
+		};
+
+		subtest "a kept terminate whose clean-up fails again stops with the command that finishes it" => sub {
+			plan tests => 5;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			reset_secrets($env);
+			$kept_terminate->(result => 'post-failed', error => $cut_short);
+			my $count = scalar(deployment_lookup($env));
+			no warnings 'redefine';
+			local *Genesis::Env::Secrets::Plan::_remove_secrets = sub {
+				return ({ok => 1, error => 1}, "generated secrets removed");
+			};
+			my ($rc, $out, $err) = $terminate->(secrets => 1);
+			ok(!defined($rc), "the terminate stops");
+			like("$err", qr/genesis termination-test remove-secrets 'type!=userprovided'/,
+				"and gives the command that finishes the clean-up");
+			ok(Genesis::raised($err) && ($err->exitcode // 1), "so the command exits non-zero");
+			is(scalar(deployment_lookup($env)), $count + 1, "the kept record is still written");
+			ok(!-d $pending_dir, "and nothing is left kept");
+		};
+
+		subtest "a dry run over a kept terminate cut short lists the clean-up it would finish" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			reset_secrets($env);
+			$kept_terminate->(result => 'post-failed', error => $cut_short);
+			my $count = scalar(deployment_lookup($env));
+			my ($rc, $out, $err) = $terminate->(secrets => 1, dryrun => 1);
+			like($out, qr/would remove the following generated secrets/, "it lists the secrets it would remove");
+			ok(-f "$pending_dir/record.json", "and keeps what was kept");
+			is(scalar(deployment_lookup($env)), $count, "and records nothing");
+			rmtree($pending_dir);
 		};
 
 	};

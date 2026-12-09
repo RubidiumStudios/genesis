@@ -6792,7 +6792,8 @@ sub _unrecorded_terminate_remedy {
 		"Fix the Vault error above, then run #C{%s} again.  It writes the record ".
 		"from what was kept before it does anything else, so it neither runs the ".
 		"kit's hooks again nor hands #C{bosh} the state from before this ".
-		"termination.  A #C{genesis %s deploy} writes the record first as well.",
+		"termination, and it finishes any clean-up this termination left, as its ".
+		"own options ask.  A #C{genesis %s deploy} writes the record first as well.",
 		humanize_path($dir), $self->_terminate_rerun_command, $self->name
 	) if -f "$dir/record.json";
 	return sprintf(
@@ -6947,6 +6948,252 @@ sub _remove_local_copies {
 }
 
 # }}}
+# _terminate_clean_up - remove what a terminated deployment leaves behind {{{
+#
+# Lists the environment's BOSH configs, its network claims, and its secrets,
+# and removes them as the terminate's clean-up options ask, or only says what
+# it would remove in a dry run.  Every step lists what exists first, so a
+# clean-up run again after one that was cut short finds only what is left.
+# Progress goes into $state, so a caller that catches a step that dies
+# knows which step it was and which steps finished.
+sub _terminate_clean_up {
+	my ($self, $clean_up, $state, %opts) = @_;
+	$state->{cleaned} //= {};
+	my (@kept_secrets, @removed_secrets) = ();
+	$state->{step} = 'listing the configs, network claims, and secrets to clean up';
+	my $start_cleanup = gettimeofday();
+	$self->notify({pending => 1},
+		"gathering list of associated items for cleanup..."
+	);
+	$self->manifest_provider->{suppress_notification} = 1; # Suppress notifications
+	my @all_secrets = $self->secrets_plan(silent => 1)->secrets;
+	my @generated_secrets = grep {$_->exists} grep {$_->type ne 'userprovided'} @all_secrets;
+	my @user_secrets = grep {$_->exists} grep {$_->type eq 'userprovided'} @all_secrets;
+	push(@{$clean_up->{secrets} ? \@removed_secrets : \@kept_secrets}, @generated_secrets);
+	push(@{$clean_up->{user_secrets} ? \@removed_secrets : \@kept_secrets}, @user_secrets);
+	$self->secrets_plan->verbose(1);
+
+	my $claims = {};
+	my $configs = {};
+	if (! $self->use_create_env) {
+		# TODO: kits may have multiple config files of a given type, so in the
+		#       future, we'll ask the kit for the list of config file names,
+		#       and then iterate over them to get the list of existing configs.
+		my $config_name = sprintf('%s.%s', $self->name, $self->type);
+		for my $config_type (qw{cloud runtime cpi}) {
+			push(@{$configs->{$config_type}}, $config_name)
+				if $self->bosh->has_config($config_type, $config_name);
+		}
+		my $network_claims = $clean_up->{networking}
+			? $self->get_network_claims()
+			: {};
+		if (scalar keys $network_claims->%*) {
+			for my $network (keys $network_claims->%*) {
+				$claims->{$network}{description} = sprintf("\n  #Cu{%s}:", $network);
+				for my $subnet (sort keys $network_claims->{$network}->%*) {
+					my $subnet_info = {
+						'path' => $network_claims->{$network}{$subnet}{path},
+						'range' => $network_claims->{$network}{$subnet}{ips},
+						'description' => sprintf(
+							"%s#i{%s:} #c{%s}", bullet(''), $subnet, $network_claims->{$network}{$subnet}{ips})
+					};
+					push $claims->{$network}{subnets}->@*, $subnet_info;
+				}
+			}
+		}
+	}
+	info(" #G{done}".pretty_duration(gettimeofday() - $start_cleanup));
+
+	# Dry-run output
+	if ($opts{dryrun}) {
+		if (scalar keys $configs->%*) {
+			my $config_descriptions = [];
+			for my $config_type (sort keys $configs->%*) {
+				push(@$config_descriptions, sprintf(
+					"would #r{remove} the following #r{%s config} files:\n%s",
+					$config_type, join("\n", map {bullet("#c{$_}")} $configs->{$config_type}->@*)
+				));
+			}
+			dryrun("\n%s", join("\n", $config_descriptions->@*));
+		} elsif (!$self->use_create_env) {
+			dryrun("\nno config files found to remove.");
+		}
+
+		if (scalar(keys $claims->%*)) {
+			my $claim_descriptions = [];
+			for my $network (sort keys $claims->%*) {
+				my $block = $claims->{$network}{description};
+				$block .= "\n".$_->{description} for $claims->{$network}{subnets}->@*;
+				push(@$claim_descriptions, $block);
+			}
+			dryrun("\nwould #%s{%s} the following network claims:\n%s",
+				$clean_up->{networking} ? ("r",'release') : ('G','keep'),
+				join("\n", $claim_descriptions->@*)
+			);
+		} elsif (!$self->use_create_env) {
+			dryrun("\nno network claims found to release.");
+		}
+
+		# TODO: Add the credhub secrets to the list of secrets to remove if not using create-env
+
+		dryrun(
+			"\nwould #G{keep} the following #G{%s} secrets:\n%s",
+			join(" and ", ($clean_up->{secrets} ? () : 'generated'), ($clean_up->{user_secrets} ? () : 'user-provided')),
+			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @kept_secrets)
+		) if (scalar @kept_secrets);
+
+		dryrun(
+			"\nwould #r{remove} the following #r{%s} secrets:\n%s",
+			join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ())),
+			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @removed_secrets)
+		) if (scalar @removed_secrets);
+
+		return 1;
+	}
+
+	# Actual cleanup
+	if (scalar $configs->%*) {
+		$state->{step} = 'removing its BOSH configs';
+		$self->notify("removing BOSH config files...");
+		for my $config_type (sort keys $configs->%*) {
+			for my $config_name ($configs->{$config_type}->@*) {
+				my $start = gettimeofday();
+				info({pending => 1}, "  - removing %s config file %s...", $config_type, $config_name);
+				my ($out, $rc, $err) = $self->bosh->delete_config($config_type, $config_name);
+				info(
+					'%s%s',
+					$rc ? "#R{failed}": "#G{done.}",
+					$rc ? "\n\n$err" : pretty_duration(gettimeofday() - $start)
+				)
+			}
+		}
+	}
+	$state->{cleaned}{configs} = 1;
+
+	if (scalar $claims->%*) {
+		if ($clean_up->{networking}) {
+			$state->{step} = 'releasing its network claims';
+			$self->notify("releasing network claims...");
+			for my $network (sort keys $claims->%*) {
+				my $start = gettimeofday();
+				info("  releasing claims for the #C{%s} network...", $network);
+				# FIXME: Need to revisit the short-circuiting here... (also let's not reuse the $ok variable in local scope as its confusing)
+				my $ok = 1;
+				for my $subnet ($claims->{$network}{subnets}->@*) {
+					info("%s", $subnet->{description});
+					$ok = $self->bosh->vault->clear($subnet->{path});
+					last unless $ok;
+				}
+				info(
+					'%s%s',
+					$ok ? " #G{done.}" : " #R{failed}",
+					$ok ? pretty_duration(gettimeofday() - $start) : '' # TODO: capture bail message and print it here
+				)
+			}
+		} else {
+			$self->notify("keeping network claims for this environment");
+		}
+	}
+	$state->{cleaned}{claims} = 1;
+
+	# A removal that fails is recorded as the other failures after the
+	# delete are, and its error names the secrets left and the command
+	# that removes them.
+	if (scalar @removed_secrets) {
+		$state->{step} = 'removing its secrets';
+		my $kinds = join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ()));
+		$self->notify("removing #r{%s} secrets...", $kinds);
+		my ($results) = $self->secrets_plan->_remove_secrets(
+			\@removed_secrets,
+			verbose => 1,
+			confirm => 'none',
+			no_header => 1,
+		);
+		if ($results->{error}) {
+			info("#r{error!}");
+			$state->{secrets_left} = 1;
+			$opts{on_secrets_failed}->($kinds) if $opts{on_secrets_failed};
+		} else {
+			info("#g{done.}");
+		}
+	}
+	$state->{cleaned}{secrets} = 1 unless $state->{secrets_left};
+	return 1;
+}
+
+# }}}
+# _terminate_clean_up_left - the clean-up steps a terminate owed and did not finish {{{
+sub _terminate_clean_up_left {
+	my ($self, $clean_up, $cleaned) = @_;
+	my $secret_kinds = join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ()));
+	my $remove_secrets = join(' ', 'genesis', $self->name, 'remove-secrets',
+		$clean_up->{secrets} && $clean_up->{user_secrets} ? ()
+		: $clean_up->{secrets} ? "'type!=userprovided'"
+		: 'type=userprovided'
+	);
+	my @left = (
+		(!$self->use_create_env && !$cleaned->{configs} ? 'removing its BOSH configs' : ()),
+		(!$self->use_create_env && $clean_up->{networking} && !$cleaned->{claims} ? 'releasing its network claims' : ()),
+		($secret_kinds && !$cleaned->{secrets} ? "removing its $secret_kinds secrets, which #C{$remove_secrets} does" : ()),
+	);
+	return (\@left, $secret_kinds, $remove_secrets);
+}
+
+# }}}
+# _finish_pending_terminate - finish the clean-up a kept terminate was cut short before {{{
+#
+# A kept terminate whose delete went through but which did not succeed was
+# cut short after the delete, so its configs, network claims, or secrets
+# can still be there.  Once its record is written, the clean-up runs as the
+# current terminate's options ask, and a step that fails again stops the
+# command with the steps left and the command that finishes them, rather
+# than reporting a termination that left them undone as a success.
+sub _finish_pending_terminate {
+	my ($self, $pending, $clean_up, %opts) = @_;
+	return 1 if ($pending->{result} // '') eq Genesis::Env::Deployment::action_succeeded;
+	my $dryrun = $opts{dryrun};
+	$self->notify(
+		"finishing the clean-up the termination at %s did not finish...%s",
+		$pending->{timestamp}, $dryrun ? ' #i{(dry-run)}' : ''
+	);
+
+	if ($clean_up->{resources} && !$self->use_create_env) {
+		$self->notify("cleaning up any unused resources...");
+		# Unused resources are the director's, not this environment's, so a
+		# clean-up that fails is shown and the rest goes on, as it does in a
+		# terminate.
+		my $cleaned = eval { $self->bosh->cleanup(%opts, env => $self, all => 1) };
+		my $cleanup_error = $@;
+		error("\nCleaning up unused resources failed: %s", _error_text($cleanup_error))
+			if $cleanup_error;
+	}
+
+	my $state = {cleaned => {}};
+	eval { $self->_terminate_clean_up($clean_up, $state, dryrun => $dryrun); 1 } or do {
+		my $error = $@;
+		die $error if $dryrun;
+		my ($left) = $self->_terminate_clean_up_left($clean_up, $state->{cleaned});
+		bail(
+			Genesis::carried_detail($error),
+			"The BOSH deployment for #C{%s} was deleted and its termination is recorded, ".
+			"but %s failed while finishing its clean-up:\n\n%s%s",
+			$self->name, $state->{step} // 'the clean-up', _error_text($error),
+			@$left ? "\n\nThese clean-up steps did not run:".join('', map {"\n[[  - >>$_"} @$left) : ''
+		);
+	};
+	if ($state->{secrets_left}) {
+		my (undef, $kinds, $remove_secrets) = $self->_terminate_clean_up_left($clean_up, $state->{cleaned});
+		bail(
+			"The BOSH deployment for #C{%s} was deleted and its termination is recorded, ".
+			"but its %s secrets were not removed from the vault; see the error above.\n\n".
+			"Run #C{%s} to finish removing them.",
+			$self->name, $kinds, $remove_secrets
+		);
+	}
+	return 1;
+}
+
+# }}}
 # terminate - terminate the environment {{{
 sub terminate {
 	my ($self, %opts) = @_;
@@ -7003,7 +7250,10 @@ sub terminate {
 				$self->name, $self->name
 			);
 		}
-		return 1 if $replayed eq 'deleted';
+		# A kept terminate that deleted the deployment but was cut short
+		# leaves its clean-up to this one, as this one's options ask.
+		return $self->_finish_pending_terminate($pending, \%clean_up, %opts)
+			if $replayed eq 'deleted';
 	}
 
 	my $ok = undef;
@@ -7349,7 +7599,7 @@ sub terminate {
 	my $read_log = $dryrun ? '' : sprintf(
 		"genesis %s info %s --print-artifact log", $self->name, $audit_data{timestamp}
 	);
-	my ($later, $step, %cleaned);
+	my ($later, $step);
 
 	# The hook after the delete runs first, and the log is written once the
 	# outcome is known, whether or not the hook failed.  The record archives
@@ -7453,193 +7703,25 @@ sub terminate {
 		return 0;
 	}
 
-	# Determine existing claims, configs and secrets, then remove them.  A
-	# dry run only lists them.
-	my (@kept_secrets, @removed_secrets) = ();
-	my $secrets_left;
-	my $clean_up = sub {
-		$step = 'listing the configs, network claims, and secrets to clean up';
-		my $start_cleanup = gettimeofday();
-		$self->notify({pending => 1},
-			"gathering list of associated items for cleanup..."
-		);
-		$self->manifest_provider->{suppress_notification} = 1; # Suppress notifications
-		my @all_secrets = $self->secrets_plan(silent => 1)->secrets;
-		my @generated_secrets = grep {$_->exists} grep {$_->type ne 'userprovided'} @all_secrets;
-		my @user_secrets = grep {$_->exists} grep {$_->type eq 'userprovided'} @all_secrets;
-		push(@{$clean_up{secrets} ? \@removed_secrets : \@kept_secrets}, @generated_secrets);
-		push(@{$clean_up{user_secrets} ? \@removed_secrets : \@kept_secrets}, @user_secrets);
-		$self->secrets_plan->verbose(1);
-
-		my $claims = {};
-		my $configs = {};
-		if (! $self->use_create_env) {
-			# TODO: kits may have multiple config files of a given type, so in the
-			#       future, we'll ask the kit for the list of config file names,
-			#       and then iterate over them to get the list of existing configs.
-			my $config_name = sprintf('%s.%s', $self->name, $self->type);
-			for my $config_type (qw{cloud runtime cpi}) {
-				push(@{$configs->{$config_type}}, $config_name)
-					if $self->bosh->has_config($config_type, $config_name);
-			}
-			my $network_claims = $clean_up{networking}
-				? $self->get_network_claims()
-				: {};
-			if (scalar keys $network_claims->%*) {
-				for my $network (keys $network_claims->%*) {
-					$claims->{$network}{description} = sprintf("\n  #Cu{%s}:", $network);
-					for my $subnet (sort keys $network_claims->{$network}->%*) {
-						my $subnet_info = {
-							'path' => $network_claims->{$network}{$subnet}{path},
-							'range' => $network_claims->{$network}{$subnet}{ips},
-							'description' => sprintf(
-								"%s#i{%s:} #c{%s}", bullet(''), $subnet, $network_claims->{$network}{$subnet}{ips})
-						};
-						push $claims->{$network}{subnets}->@*, $subnet_info;
-					}
-				}
-			}
-		}
-		info(" #G{done}".pretty_duration(gettimeofday() - $start_cleanup));
-
-		# Dry-run output
-		if ($dryrun) {
-			if (scalar keys $configs->%*) {
-				my $config_descriptions = [];
-				for my $config_type (sort keys $configs->%*) {
-					push(@$config_descriptions, sprintf(
-						"would #r{remove} the following #r{%s config} files:\n%s",
-						$config_type, join("\n", map {bullet("#c{$_}")} $configs->{$config_type}->@*)
-					));
-				}
-				dryrun("\n%s", join("\n", $config_descriptions->@*));
-			} elsif (!$self->use_create_env) {
-				dryrun("\nno config files found to remove.");
-			}
-
-			if (scalar(keys $claims->%*)) {
-				my $claim_descriptions = [];
-				for my $network (sort keys $claims->%*) {
-					my $block = $claims->{$network}{description};
-					$block .= "\n".$_->{description} for $claims->{$network}{subnets}->@*;
-					push(@$claim_descriptions, $block);
-				}
-				dryrun("\nwould #%s{%s} the following network claims:\n%s",
-					$clean_up{networking} ? ("r",'release') : ('G','keep'),
-					join("\n", $claim_descriptions->@*)
-				);
-			} elsif (!$self->use_create_env) {
-				dryrun("\nno network claims found to release.");
-			}
-
-			# TODO: Add the credhub secrets to the list of secrets to remove if not using create-env
-
-			dryrun(
-				"\nwould #G{keep} the following #G{%s} secrets:\n%s",
-				join(" and ", ($clean_up{secrets} ? () : 'generated'), ($clean_up{user_secrets} ? () : 'user-provided')),
-				join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @kept_secrets)
-			) if (scalar @kept_secrets);
-
-			dryrun(
-				"\nwould #r{remove} the following #r{%s} secrets:\n%s",
-				join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ())),
-				join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @removed_secrets)
-			) if (scalar @removed_secrets);
-
-			return 1;
-		}
-
-		# Actual cleanup
-		if (scalar $configs->%*) {
-			$step = 'removing its BOSH configs';
-			$self->notify("removing BOSH config files...");
-			for my $config_type (sort keys $configs->%*) {
-				for my $config_name ($configs->{$config_type}->@*) {
-					my $start = gettimeofday();
-					info({pending => 1}, "  - removing %s config file %s...", $config_type, $config_name);
-					my ($out, $rc, $err) = $self->bosh->delete_config($config_type, $config_name);
-					info(
-						'%s%s',
-						$rc ? "#R{failed}": "#G{done.}",
-						$rc ? "\n\n$err" : pretty_duration(gettimeofday() - $start)
-					)
-				}
-			}
-		}
-		$cleaned{configs} = 1;
-
-		if (scalar $claims->%*) {
-			if ($clean_up{networking}) {
-				$step = 'releasing its network claims';
-				$self->notify("releasing network claims...");
-				for my $network (sort keys $claims->%*) {
-					my $start = gettimeofday();
-					info("  releasing claims for the #C{%s} network...", $network);
-					# FIXME: Need to revisit the short-circuiting here... (also let's not reuse the $ok variable in local scope as its confusing)
-					my $ok = 1;
-					for my $subnet ($claims->{$network}{subnets}->@*) {
-						info("%s", $subnet->{description});
-						$ok = $self->bosh->vault->clear($subnet->{path});
-						last unless $ok;
-					}
-					info(
-						'%s%s',
-						$ok ? " #G{done.}" : " #R{failed}",
-						$ok ? pretty_duration(gettimeofday() - $start) : '' # TODO: capture bail message and print it here
-					)
-				}
-			} else {
-				$self->notify("keeping network claims for this environment");
-			}
-		}
-		$cleaned{claims} = 1;
-
-		# A removal that fails is recorded as the other failures after the
-		# delete are, and its error names the secrets left and the command
-		# that removes them.
-		if (scalar @removed_secrets) {
-			$step = 'removing its secrets';
-			my $kinds = join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ()));
-			$self->notify("removing #r{%s} secrets...", $kinds);
-			my ($results) = $self->secrets_plan->_remove_secrets(
-				\@removed_secrets,
-				verbose => 1,
-				confirm => 'none',
-				no_header => 1,
-			);
-			if ($results->{error}) {
-				info("#r{error!}");
-				$secrets_left = 1;
-				$write_log->("Termination succeeded, but removing its $kinds secrets failed.")
-					if $write_log;
-			} else {
-				info("#g{done.}");
-			}
-		}
-		$cleaned{secrets} = 1 unless $secrets_left;
-		return 1;
+	# The configs, network claims, and secrets are cleaned up, or only
+	# listed in a dry run, as the clean-up options ask.
+	my $state = {cleaned => {}};
+	my $on_secrets_failed = sub {
+		$write_log->("Termination succeeded, but removing its $_[0] secrets failed.") if $write_log;
 	};
 
-	return $clean_up->() if $dryrun;
+	return $self->_terminate_clean_up(\%clean_up, $state, dryrun => 1) if $dryrun;
 	unless ($later) {
-		eval { $clean_up->(); 1 } or do {
-			$later = {step => $step, error => $@};
-			eval { $write_log->("Termination succeeded, but $step failed.") } if $write_log;
+		eval { $self->_terminate_clean_up(\%clean_up, $state, on_secrets_failed => $on_secrets_failed); 1 } or do {
+			$later = {step => $state->{step}, error => $@};
+			eval { $write_log->("Termination succeeded, but $state->{step} failed.") } if $write_log;
 		};
 	}
+	my $secrets_left = $state->{secrets_left};
 
 	# What the clean-up left, and the commands that finish it.
-	my $secret_kinds = join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ()));
-	my $remove_secrets = join(' ', 'genesis', $self->name, 'remove-secrets',
-		$clean_up{secrets} && $clean_up{user_secrets} ? ()
-		: $clean_up{secrets} ? "'type!=userprovided'"
-		: 'type=userprovided'
-	);
-	my @left = (
-		(!$self->use_create_env && !$cleaned{configs} ? 'removing its BOSH configs' : ()),
-		(!$self->use_create_env && $clean_up{networking} && !$cleaned{claims} ? 'releasing its network claims' : ()),
-		($secret_kinds && !$cleaned{secrets} ? "removing its $secret_kinds secrets, which #C{$remove_secrets} does" : ()),
-	);
+	my ($left, $secret_kinds, $remove_secrets) = $self->_terminate_clean_up_left(\%clean_up, $state->{cleaned});
+	my @left = @$left;
 	my $record_error = $later ? sprintf(
 		"The deployment was deleted, but %s failed afterwards: %s%s",
 		$later->{step},
