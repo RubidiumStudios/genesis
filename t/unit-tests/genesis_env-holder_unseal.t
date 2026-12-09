@@ -107,7 +107,14 @@ sub after_deploy {
 
 	my (@prompts, @handed, %registered_at_prompt, $keys_during_unseal);
 	my ($log, $stderr, $stdout);
-	my ($rc, $died, $pre_died, $pre_state, $bosh_ran);
+	my ($rc, $died, $pre_died, $pre_state, $bosh_ran, $started, $finished);
+	# A node BOSH has just restarted may not answer its first few seal-status
+	# calls, and the target may not answer `safe vault status` either.
+	my %silent;
+	my $silent = sub {
+		my ($who) = @_;
+		return ($silent{$who}++ < ($opts{silent_for} // 0));
+	};
 	{
 		no warnings 'redefine';
 		local *Genesis::Env::vault = sub { $_[0]->{__vault} };
@@ -138,13 +145,16 @@ sub after_deploy {
 			return $answer;
 		};
 		my $clock = 1000;
+		$started = $clock;
 		local *Service::Vault::_now = sub { $clock };
 		local *Service::Vault::_pause = sub { $clock += $_[1] };
 		local *Service::Vault::_node_request = sub {
 			my ($self, $node, $method, $path, $payload) = @_;
 			my $n = $nodes->{$node} or return wantarray ? (undef, 'unreachable') : undef;
 			my $reply;
-			if ($path eq 'sys/seal-status') {
+			if ($path eq 'sys/seal-status' && $silent->($node)) {
+				return wantarray ? (undef, 'connection refused') : undef;
+			} elsif ($path eq 'sys/seal-status') {
 				$reply = state_of($n);
 			} elsif ($path eq 'sys/unseal' && $payload->{reset}) {
 				$n->{given} = [];
@@ -174,8 +184,10 @@ sub after_deploy {
 				give($n, $_) for @keys[0 .. $n->{t} - 1];
 				return $n->{sealed} ? ('unseal failed', 1, '') : ('Vault is now unsealed', 0, '');
 			}
-			return (encode_json(state_of($n)), $n->{sealed} ? 2 : 0, '')
-				if grep {$_ eq 'vault'} @args;
+			if (grep {$_ eq 'vault'} @args) {
+				return ('', 2, 'connection refused') if $silent->('target');
+				return (encode_json(state_of($n)), $n->{sealed} ? 2 : 0, '');
+			}
 			return (join("\n", map {
 				sprintf("https://%s is %s", s/:443$//r, $nodes->{$_}{sealed} ? 'sealed' : 'unsealed')
 			} sort keys %$nodes), 0, '') if grep {$_ eq 'status'} @args;
@@ -195,6 +207,7 @@ sub after_deploy {
 				$rc = eval {$env->_ensure_vault_ready_for_exodus($opts{noprompt} // 0)};
 				$died = $@;
 			}
+			$finished = $clock;
 		};
 	}
 	return {
@@ -202,6 +215,7 @@ sub after_deploy {
 		rc => $rc, died => $died, prompts => \@prompts, handed => \@handed,
 		registered => \%registered_at_prompt, keys_during_unseal => $keys_during_unseal,
 		keys_after => $vault->{unseal_keys}, log => $log, terminal => $stderr.$stdout,
+		waited => ($finished // 0) - ($started // 0),
 	};
 }
 
@@ -282,6 +296,36 @@ subtest 'nothing is asked when no node is sealed' => sub {
 	my $got = after_deploy(cluster => $nodes);
 	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked');
 	is($got->{rc}, 1, 'and the vault is ready');
+};
+
+# BOSH can finish while a restarted node is still starting, and a node that
+# does not answer yet says nothing about whether it is sealed.
+subtest 'nodes that do not answer at first are asked again, and then the holders are asked' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..1]], silent_for => 2);
+	is($got->{died}, '', 'nothing bails');
+	is(scalar(@{$got->{prompts}}), 2, 'the threshold of shares is asked for once the nodes answer');
+	ok(!(grep {$_->{sealed}} values %$nodes), 'and every node is unsealed');
+	is($got->{rc}, 1, 'the vault is ready for the exodus write');
+};
+
+subtest 'a single-node vault that does not answer at first is asked again' => sub {
+	my $nodes = cluster(nodes => [$NODES[0]], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, nodes => [], answers => [@SHARES[0..2]], silent_for => 2);
+	is(scalar(@{$got->{prompts}}), 3, 'the threshold of shares is asked for once the vault answers');
+	is($got->{rc}, 1, 'and the vault is ready');
+};
+
+subtest 'a vault that never answers ends the deploy with a clear message' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 30;
+	my $nodes = cluster(nodes => [@NODES], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, silent_for => 1_000_000);
+	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked');
+	like($got->{died}, qr/did not answer within 30s/i, 'the deploy stops, saying the vault never answered');
+	like($got->{died}, qr/key holders/i, 'that the key holders could not be asked');
+	like($got->{died}, qr/re-run this deploy/i, 'and what to do next');
+	cmp_ok($got->{waited}, '>=', 30, 'after waiting for the vault');
+	cmp_ok($got->{waited}, '<=', 33, 'for no longer than the bound');
 };
 
 subtest 'nothing is asked without a terminal' => sub {

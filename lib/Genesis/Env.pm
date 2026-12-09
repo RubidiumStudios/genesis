@@ -35,6 +35,7 @@ use File::Path qw/rmtree/;
 use IO::Compress::Gzip qw/gzip $GzipError/;
 use IO::Uncompress::Gunzip qw/gunzip $GunzipError/;
 use JSON::PP qw/encode_json decode_json/;
+use List::Util ();
 use MIME::Base64 qw/encode_base64 decode_base64/;
 use POSIX qw/strftime/;
 use Sys::Hostname ();
@@ -6119,7 +6120,19 @@ sub _ask_holders_for_unseal_keys {
 	return 0 unless in_controlling_terminal;
 
 	my $vault = $self->vault;
-	my @sealed = grep {$_ && $_->{sealed}} map {$vault->seal_status($_)} (@nodes ? @nodes : (undef));
+	my $limit = $ENV{GENESIS_VAULT_LEADER_WAIT} // '';
+	$limit = 90 unless $limit =~ /^[0-9]+$/;
+	my @answered = $self->_await_secrets_vault_seal_status($limit, @nodes);
+	bail(
+		"The deployment itself succeeded, but the vault did not answer within ".
+		"%ds, so its key holders could not be asked for their unseal key ".
+		"shares, and the exodus data for this deployment cannot be recorded.  ".
+		"Once the vault answers, have its key holders unseal every node, then ".
+		"re-run this deploy: the deployment is already up, and the re-run ".
+		"completes the exodus update.",
+		$limit
+	) unless @answered;
+	my @sealed = grep {$_->{sealed}} @answered;
 	return 0 unless @sealed;
 	my ($threshold) = grep {/^[1-9][0-9]*$/} map {$_->{t} // ''} @sealed;
 	unless ($threshold) {
@@ -6157,6 +6170,41 @@ sub _ask_holders_for_unseal_keys {
 	}
 	$vault->hold_typed_unseal_keys(@shares);
 	return 1;
+}
+
+# }}}
+# _await_secrets_vault_seal_status - each node's seal status, once it answers {{{
+#
+# BOSH can finish while a node it restarted is still starting, and a node
+# that does not answer yet says nothing about whether it is sealed.  Each
+# node, or the target for a single-node vault, is asked every few seconds
+# until every one has answered or one says it is sealed, within $limit
+# seconds of wall-clock time.  When no node answers in that time, the target
+# is asked once more, since it may be reachable where the nodes' own
+# addresses are not.  Returns the statuses that came back, in node order,
+# which is none at all when nothing answered.
+sub _await_secrets_vault_seal_status {
+	my ($self, $limit, @nodes) = @_;
+	my $vault = $self->vault;
+	my $deadline = $vault->_now + $limit;
+	my @asked = @nodes ? @nodes : (undef);
+	my %answer;
+	while (1) {
+		for my $i (grep {!$answer{$_}} 0 .. $#asked) {
+			my $state = $vault->seal_status($asked[$i]);
+			$answer{$i} = $state if $state;
+		}
+		last if scalar(CORE::keys(%answer)) == @asked || grep {$_->{sealed}} values(%answer);
+		my $left = $deadline - $vault->_now;
+		last if $left <= 0;
+		$vault->_pause(List::Util::min(3, $left));
+	}
+	my @states = map {$answer{$_}} sort {$a <=> $b} CORE::keys(%answer);
+	if (!@states && @nodes) {
+		my $state = $vault->seal_status;
+		push @states, $state if $state;
+	}
+	return @states;
 }
 
 # }}}
