@@ -5513,7 +5513,7 @@ sub _pre_deploy {
 				"BOSH finishes, so run that deploy from a terminal with them on hand.",
 				$self->secrets_mount
 			);
-		} elsif ($none_stored && in_controlling_terminal) {
+		} elsif ($none_stored && in_controlling_terminal && !$noprompt) {
 			# Keys held by people rather than stored: the holders type their
 			# shares after BOSH, in _ensure_vault_ready_for_exodus.
 			debug("[[ERROR: >>%s", $message);
@@ -5526,15 +5526,24 @@ sub _pre_deploy {
 			);
 			$self->{deployment_state}{unseal_keys_from_holders} = 1;
 		} elsif ($none_stored) {
+			# Nobody can type a share after BOSH: there is no terminal, or --yes
+			# said that this run asks nothing.
 			debug("[[ERROR: >>%s", $message);
+			my $terminal = in_controlling_terminal;
 			bail(
 				"Cannot proceed with deployment - vault unsealing may be required after ".
 				"deployment and no unseal keys are stored, so the vault's key holders ".
-				"would have to type their shares once BOSH finishes, and this run has ".
-				"no terminal for them to type into.  A run has a terminal only when both ".
-				"its input and its output are one, so a deploy piped through #C{tee} ".
-				"has none.  Run the deploy from a terminal, without piping its output, ".
-				"with the key holders on hand to type their shares."
+				"would have to type their shares once BOSH finishes, and %s.%s  Run the ".
+				"deploy from a terminal%s, without piping its output, with the key ".
+				"holders on hand to type their shares.",
+				join(', and ',
+					($noprompt ? ('this run was given #y{--yes}, which means it asks nothing') : ()),
+					($terminal ? () : ('this run has no terminal for them to type into'))
+				),
+				$terminal ? '' :
+					"  A run has a terminal only when both its input and its output are ".
+					"one, so a deploy piped through #C{tee} has none.",
+				$noprompt ? ' without #y{--yes}' : ''
 			);
 		} elsif (!$success && ($why // '') eq 'too-few') {
 			debug("[[ERROR: >>%s", $message);
@@ -6095,7 +6104,7 @@ sub _ensure_vault_ready_for_exodus {
 	my ($status, $attempts) = (undef, 3);
 	for my $attempt (1 .. $attempts) {
 		my $typed = $self->_ask_holders_for_unseal_keys(
-			{attempt => $attempt, attempts => $attempts}, @nodes
+			{attempt => $attempt, attempts => $attempts, noprompt => $noprompt}, @nodes
 		);
 
 		# With Strongbox on, safe unseal walks every node itself, so it stays
@@ -6141,7 +6150,8 @@ sub _ensure_vault_ready_for_exodus {
 # _ask_holders_for_unseal_keys - have the key holders type their shares {{{
 #
 # Only for a deploy that _pre_deploy marked because no unseal keys are
-# stored, and only with a terminal to type into.  When any node of the
+# stored, only with a terminal to type into, and never under --yes, which
+# the optional hashref passes on as noprompt.  When any node of the
 # secrets vault is sealed, its own sys/seal-status gives the threshold, and
 # exactly that many distinct shares are asked for.  Each is registered with
 # the logger as soon as it is read, before anything else can see it.  An
@@ -6156,6 +6166,7 @@ sub _ask_holders_for_unseal_keys {
 	my @nodes = @_;
 	return 0 unless ($self->{deployment_state} // {})->{unseal_keys_from_holders};
 	return 0 unless in_controlling_terminal;
+	return 0 if $opts->{noprompt};
 
 	my $vault = $self->vault;
 	my $limit = $ENV{GENESIS_VAULT_LEADER_WAIT} // '';

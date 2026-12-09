@@ -195,7 +195,9 @@ sub after_deploy {
 		};
 		($log, $stderr, $stdout) = capture_trace {
 			if ($opts{pre_deploy}) {
-				$pre_died = eval {$env->_pre_deploy($opts{dry_run} ? ('dry-run' => 1) : ()); 1} ? '' : $@;
+				$pre_died = eval {
+					$env->_pre_deploy(($opts{dry_run} ? ('dry-run' => 1) : ()), noprompt => $opts{noprompt} // 0); 1
+				} ? '' : $@;
 				$pre_state = {%{$env->{deployment_state} // {}}};
 				# BOSH restarts the vault, and every node comes back sealed.  A dry
 				# run ends before anything is restarted or unsealed.
@@ -277,10 +279,11 @@ subtest 'a repeated share is asked for again' => sub {
 
 subtest 'an empty answer stops the asking and leaves the vault sealed' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 3);
-	my $got = after_deploy(cluster => $nodes, answers => [$SHARES[0], ''], noprompt => 1);
+	my $got = after_deploy(cluster => $nodes, answers => [$SHARES[0], '']);
 	is(scalar(@{$got->{prompts}}), 2, 'no further share is asked for');
 	ok(!(grep {!$_->{sealed}} values %$nodes), 'no node is unsealed with a partial set');
-	like($got->{died}, qr/re-run this deploy/i, 'and the deploy ends as any other sealed vault does');
+	is($got->{died}, '', 'nothing bails while a terminal is there');
+	is($got->{rc}, 0, 'and the vault is reported not ready, as after any deploy that leaves it sealed');
 	ok(!@{$got->{keys_after} // []}, 'holding no share');
 	ok(!mentions_a_share($got->{log}.$got->{terminal}.$got->{died}), 'and showing none');
 };
@@ -314,10 +317,10 @@ subtest 'a wrong share on a single node lets the key holders enter their shares 
 
 subtest 'the key holders are asked again only a bounded number of times' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 2);
-	my $got = after_deploy(cluster => $nodes, answers => [(@WRONG) x 5], noprompt => 1);
+	my $got = after_deploy(cluster => $nodes, answers => [(@WRONG) x 5]);
 	is(scalar(@{$got->{prompts}}), 6, 'three sets of shares are asked for, and no more');
 	ok(!(grep {!$_->{sealed}} values %$nodes), 'the vault stays sealed');
-	like($got->{died}, qr/re-run this deploy/i, 'and the deploy ends as any other sealed vault does');
+	is($got->{rc}, 0, 'and the vault is reported not ready, as after any deploy that leaves it sealed');
 	my $seen = $got->{log}.$got->{terminal}.$got->{died};
 	ok(!(grep {index($seen, $_) >= 0} @WRONG), 'showing no share');
 };
@@ -366,6 +369,15 @@ subtest 'a vault that never answers ends the deploy with a clear message' => sub
 	cmp_ok($got->{waited}, '<=', 33, 'for no longer than the bound');
 };
 
+# --yes means that the run asks nothing, terminal or not.
+subtest 'nothing is asked under --yes, even at a terminal' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..2]], noprompt => 1);
+	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked');
+	ok(!(grep {!$_->{sealed}} values %$nodes), 'the vault stays sealed');
+	like($got->{died}, qr/re-run this deploy/i, 'and the sealed vault ends the deploy as before');
+};
+
 subtest 'nothing is asked without a terminal' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 3);
 	my $got = after_deploy(cluster => $nodes, terminal => 0);
@@ -409,6 +421,29 @@ subtest 'no stored keys and no terminal: the deploy stops before BOSH' => sub {
 	unlike($got->{pre_died}, qr/store the unseal keys|vault\/seal\/keys/i,
 		'and does not send the operator back to storing the keys in the vault');
 	ok(!$got->{bosh_ran}, 'so BOSH never runs');
+	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+};
+
+subtest 'no stored keys under --yes at a terminal: the deploy stops before BOSH' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, noprompt => 1, answers => [@SHARES[0..2]]);
+	like($got->{pre_died}, qr/Cannot proceed with deployment/, '_pre_deploy bails');
+	like($got->{pre_died}, qr/key holders/i, 'naming the key holders');
+	like($got->{pre_died}, qr/--yes/, 'and saying that --yes asks nothing');
+	like($got->{pre_died}, qr/without --yes/, 'so the deploy should be run without it');
+	unlike($got->{pre_died}, qr/store the unseal keys|vault\/seal\/keys/i,
+		'and does not send the operator back to storing the keys in the vault');
+	ok(!$got->{pre_state}{unseal_keys_from_holders}, 'nothing is marked for the key holders');
+	ok(!$got->{bosh_ran}, 'BOSH never runs');
+	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+};
+
+subtest 'a dry run with --yes and no stored keys warns and goes ahead' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, dry_run => 1, noprompt => 1);
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok(!$got->{pre_state}{unseal_keys_from_holders}, 'and marks nothing for the key holders');
+	like($got->{terminal}, qr/dry run.*real deploy.*key holders/is, 'the operator is warned about a real deploy');
 	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
 };
 
