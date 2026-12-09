@@ -1774,6 +1774,9 @@ sub unseal {
 		? scalar(@{$self->{unseal_keys}})
 		: ($self->seal_threshold // 3);
 	unless (@{$self->{unseal_keys}} >= $threshold) {
+		# BREAK GLASS: the unseal has failed before safe ran, and stored keys
+		# are still the last copy.  See _log_unseal_keys_for_recovery.
+		$self->_log_unseal_keys_for_recovery('', sprintf(" (none used, since the vault needs %d)", $threshold));
 		return ("Insufficient unseal keys available", 1, sprintf(
 			"the vault needs %d unseal keys, but only %d are available",
 			$threshold, scalar(@{$self->{unseal_keys}})
@@ -1842,7 +1845,8 @@ sub unseal {
 # the rule everywhere else in Genesis, and this is the exception to it.
 #
 # It is called only when an unseal has failed: by unseal for each attempt
-# that fails, and by unseal_cluster when it falls short of a quorum.  An
+# that fails, and when it holds fewer keys than the vault needs, and by
+# unseal_cluster when it falls short of a quorum.  An
 # unseal that works logs no key, and service_vault-unseal_break_glass.t
 # holds all of that.
 sub _log_unseal_keys_for_recovery {

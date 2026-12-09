@@ -2896,7 +2896,9 @@ hands over exactly that many, the first ones held. A vault that does not
 state its threshold is handed three. Shares held through
 L</hold_typed_unseal_keys> were asked for by a sealed node's own threshold,
 so all of them are handed over, and the threshold is not read again.
-Holding fewer keys than the threshold is an error, and C<safe> is not run. Retries up to three times on failure,
+Holding fewer keys than the threshold is an error, and C<safe> is not run, though stored keys are still written to
+the trace log by L</_log_unseal_keys_for_recovery>, as for any failed
+unseal. Retries up to three times on failure,
 pausing briefly between attempts but not after the last one.
 
 Returns immediately with success if the vault is already unsealed.
@@ -3209,7 +3211,9 @@ what it logs.>
 
 Writes every unseal key this vault object holds to the trace log, in the
 clear, under a line that says the unseal failed. L</unseal> calls it for
-each attempt that fails, and L</unseal_cluster> calls it when the nodes
+each attempt that fails, and once when it holds fewer keys than the vault's
+threshold and refuses before C<safe> runs. L</unseal_cluster> calls it when
+the nodes
 it opened fall short of a quorum. Nothing calls it for an unseal that
 works.
 
@@ -3246,7 +3250,8 @@ far short of a quorum a cluster fell.
 
 Optional. A note on which keys were used, set after "all available keys".
 It defaults to C< (first three used)>. L</unseal> passes the number it
-handed C<safe unseal>, which is the vault's threshold, and the cluster
+handed C<safe unseal>, which is the vault's threshold, or says that none
+were used when it holds too few, and the cluster
 unseal passes the empty string, since it offers each node the keys one at a
 time.
 

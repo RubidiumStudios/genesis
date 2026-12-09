@@ -26,6 +26,10 @@ my $dir = tempdir(CLEANUP => 1);
 mkdir "$dir/bin";
 put_file("$dir/bin/safe", 0755, <<'EOS');
 #!/bin/bash
+if [[ $1 == vault && -n $FAKE_STATUS ]]; then
+	printf '%s\n' "$FAKE_STATUS"
+	exit 2
+fi
 [[ -n $FAKE_ERR ]] && printf '%s\n' "$FAKE_ERR" >&2
 exit ${FAKE_RC:-0}
 EOS
@@ -55,6 +59,7 @@ sub unseal_with {
 	my (%said) = @_;
 	local $ENV{FAKE_RC}  = $said{rc} // 0;
 	local $ENV{FAKE_ERR} = $said{err} // '';
+	local $ENV{FAKE_STATUS} = $said{status} // '';
 	no warnings qw/redefine once/;
 	local *Service::Vault::_pause = sub { };
 	local *Service::Vault::_strongbox_unseal_caveat = sub { () };
@@ -76,6 +81,19 @@ subtest 'a failed unseal writes every key to the trace log, in the clear' => sub
 	like($log, qr/Failed to unseal vault cluster at https:\/\/10\.0\.0\.5 - all available keys/,
 		'under the line that says the unseal failed');
 	unlike($got->[2], qr/\Q$keys[0]\E/, 'what goes back to the caller still has a key safe echoed struck out');
+	unlike($terminal, qr/\Q$_\E/, 'and no key is shown on the terminal') for @keys[0, 4];
+};
+
+# Holding fewer stored keys than the vault's threshold is refused before
+# safe runs, and the unseal has failed all the same.  The keys are still
+# the last copy, so they are logged as for any other failed unseal.
+subtest 'fewer stored keys than the threshold writes every key to the trace log' => sub {
+	my ($got, $log, $terminal) = unseal_with(status => '{"sealed":true,"t":6,"n":6}');
+	is($got->[1], 1, 'the unseal is reported as failed');
+	like($got->[2], qr/needs 6 unseal keys, but only 5/, 'because the vault needs more keys than are held');
+	like($log, qr/\Q$_\E/, 'the key is in the trace log, unscrubbed') for @keys;
+	like($log, qr/Failed to unseal vault cluster at https:\/\/10\.0\.0\.5 - all available keys/,
+		'under the line that says the unseal failed');
 	unlike($terminal, qr/\Q$_\E/, 'and no key is shown on the terminal') for @keys[0, 4];
 };
 
