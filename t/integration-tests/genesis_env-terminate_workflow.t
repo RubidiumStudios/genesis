@@ -1585,7 +1585,7 @@ EOH
 		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
 
 	subtest "a kept terminate, and what has happened since" => sub {
-		plan tests => 2;
+		plan tests => 5;
 
 		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
 			plan tests => 6;
@@ -1654,6 +1654,46 @@ EOH
 			my $state_copy = $local_copy->('-state.json');
 			is(-f $state_copy ? slurp($state_copy) : undef, qq({"current_vm_cid":"vm-live"}\n),
 				"and its local state copy is kept");
+		};
+
+		subtest "a terminate discards a kept terminate that a newer deploy supersedes" => sub {
+			plan tests => 8;
+			my $count = $deployed_since->();
+			my ($rc, $out, $err) = $terminate->();
+			ok(!defined($rc), "the terminate stops");
+			like($flat->("$err"), qr/deployed since/, "and says the environment was deployed since");
+			like($flat->($out), qr/discard/i, "it warns that the kept terminate is discarded");
+			$untouched->($count);
+		};
+
+		subtest "a deploy discards a kept terminate that a newer deploy supersedes" => sub {
+			plan tests => 6;
+			my $count = $deployed_since->();
+			no warnings 'redefine';
+			local *Genesis::Env::_pre_deploy = sub { 0 };
+			my $out = combined_from { eval { $env->deploy(reason => 'kept test') } };
+			$env->deployments->reset;
+			delete $env->{deployment_state};
+			like($flat->($out), qr/discard/i, "it warns that the kept terminate is discarded");
+			$untouched->($count);
+			$env->deployment_cache_cleanup;
+		};
+
+		subtest "in repository mode, newer exodus data supersedes a kept terminate" => sub {
+			plan tests => 4;
+			$env->top->config->set('manifest_store', 'repository');
+			reset_exodus_data($env, reason => 'kept test deploy');
+			$kept_terminate->();
+			sleep 1;
+			$env->vault->set($env->exodus_base, 'completed', localtime(time + 2)->strftime('%Y-%m-%d %H:%M:%S %z'));
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-live"}\n));
+			my ($rc, $out, $err) = $terminate->();
+			$env->top->config->set('manifest_store', 'hybrid');
+			ok(!defined($rc), "the terminate stops");
+			ok(!-d $pending_dir, "the kept terminate is discarded");
+			ok($exodus_left->(), "the exodus data is untouched");
+			ok(-f $local_copy->('-state.json'), "and the local state copy is kept");
 		};
 
 	};

@@ -5390,14 +5390,16 @@ sub deploy {
 	# dry run writes nothing, so it cannot go on without it.
 	if (my $pending = $self->_pending_terminate) {
 		if ($opts{'dry-run'}) {
-			$self->_record_pending_terminate($pending, dryrun => 1);
+			# A kept terminate that a later deploy supersedes is only said to
+			# be out of date, and changes nothing a dry run reads.
 			bail(
 				"Cannot dry-run a deploy of #C{%s} until that termination is recorded; run ".
 				"#C{genesis %s terminate} or a deploy that is not a dry run to record it.",
 				$self->name, $self->name
-			);
+			) unless $self->_record_pending_terminate($pending, dryrun => 1) eq 'superseded';
+		} else {
+			$self->_record_pending_terminate($pending);
 		}
-		$self->_record_pending_terminate($pending);
 	}
 
 	# A terminate an older Genesis never recorded is warned of, and the deploy
@@ -6810,20 +6812,70 @@ sub _terminate_rerun_command {
 }
 
 # }}}
+# _pending_terminate_superseded - what on record is newer than a kept terminate {{{
+#
+# The journal lives in one checkout, but the vault and the deployment are
+# shared, so another checkout can deploy the environment after this one kept
+# its terminate.  Any record newer than the kept timestamp says so, and so
+# does exodus data completed after it, which is all a repository store
+# leaves.  Both readers bail on a vault they cannot read, so a failed read
+# never passes for nothing newer.
+sub _pending_terminate_superseded {
+	my ($self, $pending) = @_;
+	my $kept = $pending->{timestamp};
+	$self->deployments->reset;
+	my ($newer) = grep {($_->{timestamp} // '') gt $kept} $self->deployments->all;
+	return sprintf("the %s recorded at %s", $newer->action // 'deployment', $newer->{timestamp})
+		if $newer;
+
+	my $completed = $self->exodus_lookup('completed', undef);
+	if (defined($completed) && !ref($completed) && $completed ne '') {
+		my $at = eval { Time::Piece->strptime($completed, EXODUS_TIME_FORMAT) };
+		my $local = $at ? localtime($at->epoch)->strftime(EXODUS_TIME_FORMAT_SHORT) : undef;
+		return sprintf("the deploy its exodus data says completed at %s", $completed)
+			if defined($local) && $local gt $kept;
+	}
+	return undef;
+}
+
+# }}}
 # _record_pending_terminate - write the record a terminate kept because it could not {{{
 #
 # The record is written as the terminate meant to write it, under the
 # timestamp it chose, so running this again after a write that did go
 # through finds that record and writes no second one.  A terminate that
 # deleted the deployment also has its exodus data cleared and its local
-# state copy removed, as the terminate would have done.  A dry run only says
-# what would be recorded.  Returns whether that terminate deleted the
-# deployment.
+# state copy removed, as the terminate would have done.  A kept terminate
+# that something newer on record supersedes is discarded instead, and
+# nothing is written, cleared, or removed, because the environment it
+# describes has been deployed again since.  A dry run only says what would
+# be done.  Returns 'superseded', 'deleted', or 'not deleted'.
 sub _record_pending_terminate {
 	my ($self, $pending, %opts) = @_;
 	my $deleted = defined($pending->{delete_rc}) && "$pending->{delete_rc}" eq '0';
 	my $what = $deleted ? 'deleted the deployment' : 'did not delete all of the deployment';
 	my $dir = humanize_path($self->_pending_terminate_dir);
+
+	if (my $newer = $self->_pending_terminate_superseded($pending)) {
+		if ($opts{dryrun}) {
+			dryrun(
+				"\nA termination of #C{%s} at %s %s, but its record was never written, and %s ".
+				"is newer.  A terminate or deploy that is not a dry run discards what was kept ".
+				"in #C{%s}, and records nothing from it.",
+				$self->name, $pending->{timestamp}, $what, $newer, $dir
+			);
+		} else {
+			warning(
+				"\nA termination of #C{%s} at %s %s, but its record was never written, and %s ".
+				"is newer, so the environment has been deployed since.  Genesis discards what ".
+				"was kept in #C{%s}, and records nothing from it, so the deployment as it is now ".
+				"keeps its exodus data and its state.",
+				$self->name, $pending->{timestamp}, $what, $newer, $dir
+			);
+			$self->_clear_pending_terminate;
+		}
+		return 'superseded';
+	}
 
 	if ($opts{dryrun}) {
 		dryrun(
@@ -6832,7 +6884,7 @@ sub _record_pending_terminate {
 			"#C{%s}, before it does anything else.",
 			$self->name, $pending->{timestamp}, $what, $dir
 		);
-		return $deleted;
+		return $deleted ? 'deleted' : 'not deleted';
 	}
 
 	$self->notify(
@@ -6875,7 +6927,7 @@ sub _record_pending_terminate {
 	$self->deployments->reset;
 	warning("\nThat termination did not finish: %s", $pending->{error})
 		if $deleted && ($pending->{result} // '') ne Genesis::Env::Deployment::action_succeeded && $pending->{error};
-	return $deleted;
+	return $deleted ? 'deleted' : 'not deleted';
 }
 
 # }}}
@@ -6936,8 +6988,22 @@ sub terminate {
 	# history as it is.  When the earlier one deleted the deployment, there
 	# is nothing left to do.  When it did not, this one goes on from the
 	# files it left, which are in the record now.
+	# A kept terminate that a later deploy, from this checkout or another,
+	# supersedes describes an environment that is no longer there, so it is
+	# discarded and this terminate stops, because what it was asked to
+	# terminate may not be what is deployed now.
 	if (my $pending = $self->_pending_terminate) {
-		return 1 if $self->_record_pending_terminate($pending, dryrun => $dryrun);
+		my $replayed = $self->_record_pending_terminate($pending, dryrun => $dryrun);
+		if ($replayed eq 'superseded') {
+			return 0 if $dryrun;
+			bail(
+				"#C{%s} has been deployed since the termination that was kept for it, so ".
+				"that termination was discarded and nothing was terminated.  Run ".
+				"#C{genesis %s terminate} again to terminate it as it is now.",
+				$self->name, $self->name
+			);
+		}
+		return 1 if $replayed eq 'deleted';
 	}
 
 	my $ok = undef;
