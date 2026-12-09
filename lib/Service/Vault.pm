@@ -1719,6 +1719,10 @@ sub hold_typed_unseal_keys {
 
 # }}}
 # drop_unseal_keys - let go of every unseal key this object holds {{{
+#
+# Only this object's copy goes.  Each key stays on the logger's redaction
+# list for the life of the process, on purpose, so that any later line
+# that happens to contain one is still struck.
 sub drop_unseal_keys {
 	my ($self) = @_;
 	delete($self->{unseal_keys});

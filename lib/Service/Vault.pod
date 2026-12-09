@@ -2816,8 +2816,11 @@ B<Examples:>
 
   $vault->drop_unseal_keys();
 
-Lets go of every unseal key this object holds, whether fetched or typed. They
-stay registered with L<Genesis::Log>, so a log still strikes them.
+Lets go of every unseal key this object holds, whether fetched or typed.
+This removes only the object's own copy. Each key stays on the
+L<Genesis::Log> redaction list, in its escaped forms, for the life of the
+process. That is deliberate, because a later log line that happened to
+contain a key would otherwise be written in the clear.
 
 B<Returns:> Nothing.
 
