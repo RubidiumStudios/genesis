@@ -2925,7 +2925,10 @@ pausing briefly between attempts but not after the last one.
 
 Returns immediately with success if the vault is already unsealed.
 
-C<fetch_unseal_keys> must be called first.
+Keys must be held first, through C<fetch_unseal_keys> or
+L</hold_typed_unseal_keys>. Holding none fails at once, saying that no keys
+were read from the vault before the deploy and none were entered by its key
+holders.
 
 B<How far this reaches:> C<safe unseal> only covers the whole cluster when
 Strongbox is enabled for the target -- it asks Strongbox for every node's

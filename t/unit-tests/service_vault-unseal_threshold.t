@@ -92,6 +92,14 @@ subtest 'a vault that does not state its threshold is handed three, as before' =
 	is_deeply($handed->[0], [@KEYS[0..2]], 'with the first three keys');
 };
 
+subtest 'an unseal with no keys says so plainly' => sub {
+	my ($result, $handed) = unseal_with(keys => [], status => {sealed => JSON::PP::true, t => 3});
+	ok($result->[1], 'the unseal fails');
+	unlike($result->[2], qr/fetch_unseal_keys/, 'without naming an internal call');
+	like($result->[2], qr/no unseal keys/i, 'saying that there are no unseal keys to use');
+	is(scalar(@$handed), 0, 'and safe unseal never runs');
+};
+
 # fetch_unseal_keys runs before a deploy, while the vault still answers,
 # so it can ask how many keys the vault needs rather than assume three.
 sub fetch_with {

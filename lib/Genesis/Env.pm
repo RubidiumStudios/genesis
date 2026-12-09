@@ -6103,9 +6103,15 @@ sub _ensure_vault_ready_for_exodus {
 	# holders may enter their shares again, up to three times in all.
 	my ($status, $attempts) = (undef, 3);
 	for my $attempt (1 .. $attempts) {
-		my $typed = $self->_ask_holders_for_unseal_keys(
+		my ($typed, $stopped) = $self->_ask_holders_for_unseal_keys(
 			{attempt => $attempt, attempts => $attempts, noprompt => $noprompt}, @nodes
 		);
+		# The holders declined, or the vault cannot say how many shares it
+		# needs.  No key can arrive, so nothing is tried and nothing waits.
+		if ($stopped) {
+			$status = $self->vault->status;
+			last;
+		}
 
 		# With Strongbox on, safe unseal walks every node itself, so it stays
 		# the first resort there.  The cluster pass below still finishes the
@@ -6159,7 +6165,9 @@ sub _ensure_vault_ready_for_exodus {
 # and no partial set is ever submitted.  An optional leading hashref names
 # the attempt and how many are allowed, so that a later attempt says why the
 # holders are being asked again.  Returns 1 when the vault now holds the
-# shares, or 0 when nothing was asked or the asking stopped short.
+# shares, or 0 when it does not.  In list context a second value is 1 when
+# the asking stopped short, because a holder gave an empty answer or the
+# vault did not say how many shares it needs, so that no key can arrive.
 sub _ask_holders_for_unseal_keys {
 	my $self = shift;
 	my $opts = ref($_[0]) eq 'HASH' ? shift : {};
@@ -6189,7 +6197,7 @@ sub _ask_holders_for_unseal_keys {
 			"The vault is sealed, but it did not report how many unseal key ".
 			"shares it needs, so its key holders cannot be asked for them."
 		);
-		return 0;
+		return (0, 1);
 	}
 
 	if (($opts->{attempt} // 1) > 1) {
@@ -6218,7 +6226,7 @@ sub _ask_holders_for_unseal_keys {
 				"No share was entered, so the vault stays sealed, and no share ".
 				"entered so far has been used."
 			);
-			return 0;
+			return (0, 1);
 		}
 		if (grep {$_ eq $share} @shares) {
 			warning("That share was already entered.  Each share must come from a different key holder.");

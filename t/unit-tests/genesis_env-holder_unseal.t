@@ -309,6 +309,37 @@ subtest 'an empty answer stops the asking and leaves the vault sealed' => sub {
 	ok(!mentions_a_share($got->{log}.$got->{terminal}.$got->{died}), 'and showing none');
 };
 
+# Once the holders decline, no key can arrive, so there is nothing to wait
+# for and nothing to try.
+subtest 'declining on a cluster ends the unsealing without waiting out the bound' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 60;
+	my $nodes = cluster(nodes => [@NODES], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, answers => ['']);
+	is(scalar(@{$got->{prompts}}), 1, 'the asking stops at the empty answer');
+	cmp_ok($got->{waited}, '<', 10, 'and nothing waits for keys that cannot arrive');
+	is($got->{rc}, 0, 'the vault is reported not ready');
+	unlike($got->{terminal}, qr/fetch_unseal_keys|no unseal keys were fetched/, 'and nothing speaks of fetching keys');
+};
+
+subtest 'declining on a single node gives no misleading error' => sub {
+	my $nodes = cluster(nodes => [$NODES[0]], threshold => 3);
+	my $got = after_deploy(cluster => $nodes, nodes => [], answers => ['']);
+	is(scalar(@{$got->{prompts}}), 1, 'the asking stops at the empty answer');
+	is(scalar(@{$got->{handed}}), 0, 'safe unseal never runs');
+	unlike($got->{terminal}, qr/fetch_unseal_keys/, 'and nothing says that fetch_unseal_keys must be called');
+	is($got->{rc}, 0, 'the vault is reported not ready');
+};
+
+subtest 'a sealed vault that reports no threshold is not unsealed with nothing' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 60;
+	my $nodes = cluster(nodes => [@NODES], threshold => 0);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..2]]);
+	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked');
+	like($got->{terminal}, qr/did not report how many/i, 'the operator is told why');
+	cmp_ok($got->{waited}, '<', 10, 'and nothing waits for keys that cannot arrive');
+	is($got->{rc}, 0, 'the vault is reported not ready');
+};
+
 # A share that is well formed but wrong is found out only once the vault
 # has the threshold, and nobody can tell which share it was.  While the
 # terminal is still there, the key holders may enter their shares again,

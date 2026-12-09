@@ -1782,7 +1782,9 @@ sub unseal {
 
 	# Check if we have stored unseal keys
 	unless ($self->{unseal_keys} && @{$self->{unseal_keys}}) {
-		return ("No unseal keys available", 1, "fetch_unseal_keys() must be called first");
+		return ("No unseal keys available", 1,
+			"there are no unseal keys to use, since none were read from the vault ".
+			"before the deploy and none were entered by its key holders");
 	}
 
 	# safe unseal reads the vault's threshold and asks for that many keys, so
