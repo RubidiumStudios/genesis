@@ -96,9 +96,10 @@ subtest '_derive_deploy_reason reads the last deploy, not a newer terminate' => 
 		'HEAD is still the commit last deployed');
 };
 
-# Runs info over the given history, newest first, with the given exodus data.
+# Runs info over the given history, newest first, with the given exodus data,
+# in the given store, and with the given terminate kept, if any.
 sub information_over {
-	my ($records, $exodus) = @_;
+	my ($records, $exodus, %o) = @_;
 	my $fake_env = bless({}, 'FakeEnv');
 	my $info_mgr = bless {env => $fake_env, __all_deployments => [@$records]},
 		'Genesis::Env::DeploymentManager';
@@ -107,7 +108,9 @@ sub information_over {
 	local *Genesis::Top::new = sub { bless({}, 'FakeTop') };
 	local *FakeTop::load_env = sub { $fake_env };
 	local *FakeEnv::with_vault = sub { $_[0] };
-	local *FakeEnv::manifest_store = sub { 'hybrid' };
+	local *FakeEnv::manifest_store = sub { $o{store} // 'hybrid' };
+	local *FakeEnv::_pending_terminate = sub { $o{pending} };
+	local *FakeEnv::_pending_terminate_dir = sub { '/checkout/.genesis/pending-terminate/test-env' };
 	local *FakeEnv::kit = sub { bless({}, 'FakeKit') };
 	local *FakeKit::has_hook = sub { 0 };
 	local *FakeKit::version = sub { "1.0" };
@@ -153,10 +156,25 @@ subtest 'information gives no such warning for a deployed environment' => sub {
 	unlike(flat($out), $unrecorded, 'its exodus data is still there');
 };
 
+subtest 'information names a kept terminate rather than an earlier Genesis' => sub {
+	my $out = information_over([$deployed], {},
+		pending => {timestamp => '20260601130000', delete_rc => 0, result => 'success'});
+	like(flat($out), $unrecorded, 'the history is still said to end in the deploy');
+	like(flat($out), qr/termination at 20260601130000/, 'the kept termination is named by its time');
+	like(flat($out), qr{kept in /checkout/\.genesis/pending-terminate/test-env}, 'and by where it is kept');
+	unlike(flat($out), qr/earlier Genesis/, 'and an earlier Genesis is not blamed');
+	like(flat($out), qr/genesis test-env terminate/, 'and the command that writes its record is given');
+};
+
+subtest 'information gives no such warning in a repository store' => sub {
+	my $out = information_over([$deployed], {}, store => 'repository');
+	unlike(flat($out), $unrecorded, 'a repository store writes no record a terminate could add');
+};
+
 # Runs Genesis::Env::deploy with each phase stood in for, over the given
 # history and exodus data, and reports the output and what the deploy did.
 sub deploy_over {
-	my ($records, $exodus) = @_;
+	my ($records, $exodus, %o) = @_;
 	my $deploy_env = bless({}, 'Genesis::Env');
 	my $mgr = bless {env => $deploy_env, __all_deployments => [@$records]},
 		'Genesis::Env::DeploymentManager';
@@ -166,6 +184,7 @@ sub deploy_over {
 	local *Genesis::Env::name = sub { 'test-env' };
 	local *Genesis::Env::deployment_change_reason_required_size_policy = sub { 0 };
 	local *Genesis::Env::_pending_terminate = sub { undef };
+	local *Genesis::Env::manifest_store = sub { $o{store} // 'hybrid' };
 	local *Genesis::Env::deployment_cache_setup = sub { 1 };
 	local *Genesis::Env::deployments = sub { $mgr };
 	local *Genesis::Env::exodus_lookup = sub { $exodus };
@@ -198,9 +217,10 @@ subtest 'deploy gives no such warning where the signature is not there' => sub {
 		['an environment never deployed', [], {}],
 		['an environment whose last successful record is a terminate', [$failed, $terminate, $deployed], {}],
 		['a deployed environment with exodus data', [$deployed], {kit_name => 'test'}],
+		['an environment in a repository store', [$deployed], {}, store => 'repository'],
 	) {
-		my ($label, $records, $exodus) = @$case;
-		my ($out, $ran) = deploy_over($records, $exodus);
+		my ($label, $records, $exodus, %o) = @$case;
+		my ($out, $ran) = deploy_over($records, $exodus, %o);
 		unlike(flat($out), $unrecorded, "no warning for $label");
 		ok($ran->{deploy}, "and $label still deploys");
 	}

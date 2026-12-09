@@ -1078,9 +1078,20 @@ sub deployment_state {
 # lost, and only the operator knows which.  The check itself never stops the
 # command it runs in, so a history it cannot read is left to the readers
 # that need it.
+#
+# A repository store writes no record for a terminate, so there the
+# signature is what every terminate over older records leaves, and no
+# command could clear it.  A terminate this Genesis kept because its record
+# could not be written explains the signature too, so the warning names it
+# rather than an earlier Genesis.
 sub warn_terminated_without_record {
 	my ($self) = @_;
-	my $deploy = eval { $self->deployments->terminated_without_record };
+	my ($deploy, $pending) = eval {
+		return () if $self->manifest_store eq 'repository';
+		my $found = $self->deployments->terminated_without_record;
+		return () unless $found;
+		return ($found, $self->_pending_terminate);
+	};
 	if (my $err = $@) {
 		debug("Could not check %s for a terminate left unrecorded: %s", $self->name, _error_text($err));
 		return undef;
@@ -1088,6 +1099,18 @@ sub warn_terminated_without_record {
 	return undef unless $deploy;
 
 	my $when = eval { $deploy->completed('%Y/%m/%d %H:%M:%S') } // $deploy->timestamp;
+	if ($pending) {
+		warning(
+			"\nThe exodus data of #C{%s} is gone, but the newest successful record in its ".
+			"deployment history is still the deploy at %s, so Genesis reads it as deployed.  ".
+			"The termination at %s, kept in #C{%s} because its record could not be written, ".
+			"is not recorded yet.\n\n".
+			"Run #C{genesis %s terminate}, or a deploy, to write that record.",
+			$self->name, $when, $pending->{timestamp},
+			humanize_path($self->_pending_terminate_dir), $self->name
+		);
+		return $deploy;
+	}
 	warning(
 		"\nThe exodus data of #C{%s} is gone, but the newest successful record in its ".
 		"deployment history is still the deploy at %s, so Genesis reads it as deployed.  ".
