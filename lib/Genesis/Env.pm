@@ -5531,10 +5531,10 @@ sub _pre_deploy {
 				"Cannot proceed with deployment - vault unsealing may be required after ".
 				"deployment and no unseal keys are stored, so the vault's key holders ".
 				"would have to type their shares once BOSH finishes, and this run has ".
-				"no terminal for them to type into.  Run the deploy from a terminal with ".
-				"the key holders on hand, or store the unseal keys at:\n".
-				"[[  >>#C{%s}vault/seal/keys:key[1-N]",
-				$self->secrets_mount
+				"no terminal for them to type into.  A run has a terminal only when both ".
+				"its input and its output are one, so a deploy piped through #C{tee} ".
+				"has none.  Run the deploy from a terminal, without piping its output, ".
+				"with the key holders on hand to type their shares."
 			);
 		} elsif (!$success) {
 			debug("[[ERROR: >>%s", $message);

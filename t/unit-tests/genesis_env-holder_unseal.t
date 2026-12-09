@@ -368,6 +368,9 @@ subtest 'no stored keys and no terminal: the deploy stops before BOSH' => sub {
 	like($got->{pre_died}, qr/Cannot proceed with deployment/, '_pre_deploy bails');
 	like($got->{pre_died}, qr/key holders/i, 'naming the key holders');
 	like($got->{pre_died}, qr/terminal/i, 'and the terminal they need to type their shares into');
+	like($got->{pre_died}, qr/piped through tee/i, 'it says that a deploy piped through tee has no terminal');
+	unlike($got->{pre_died}, qr/store the unseal keys|vault\/seal\/keys/i,
+		'and does not send the operator back to storing the keys in the vault');
 	ok(!$got->{bosh_ran}, 'so BOSH never runs');
 	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
 };
