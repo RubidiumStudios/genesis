@@ -113,7 +113,10 @@ sub after_deploy {
 	my %silent;
 	my $silent = sub {
 		my ($who) = @_;
-		return ($silent{$who}++ < ($opts{silent_for} // 0));
+		my $for = $who eq 'target'
+			? $opts{target_silent_for} // $opts{silent_for}
+			: $opts{node_silent_for} // $opts{silent_for};
+		return ($silent{$who}++ < ($for // 0));
 	};
 	{
 		no warnings 'redefine';
@@ -355,6 +358,17 @@ subtest 'a single-node vault that does not answer at first is asked again' => su
 	my $got = after_deploy(cluster => $nodes, nodes => [], answers => [@SHARES[0..2]], silent_for => 2);
 	is(scalar(@{$got->{prompts}}), 3, 'the threshold of shares is asked for once the vault answers');
 	is($got->{rc}, 1, 'and the vault is ready');
+};
+
+# The nodes' own addresses may be unreachable from where Genesis runs,
+# while the target still answers.
+subtest 'when no node answers, the target is asked, and its threshold is used' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 6;
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..1]], node_silent_for => 1_000_000);
+	cmp_ok(scalar(@{$got->{prompts}}), '>=', 2, 'the key holders are asked');
+	like($got->{prompts}[0][0], qr/1 of 2/, 'for the threshold the target reported');
+	unlike($got->{died} // '', qr/did not answer/i, 'and the deploy does not say the vault never answered');
 };
 
 subtest 'a vault that never answers ends the deploy with a clear message' => sub {
