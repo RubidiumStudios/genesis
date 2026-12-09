@@ -7073,6 +7073,36 @@ sub terminate {
 		$self->use_create_env ? 'create-env' : 'deployed',
 		$dryrun ? ' #i{(dry-run)}' : ''
 	);
+
+	# What the record will say is kept outside the work path until it is
+	# written: first as soon as the delete returns, before any copy or
+	# clean-up that could die, and then as it finally is just before the
+	# write.  So a write that fails, or a terminate that stops on its way,
+	# leaves the next terminate or deploy what it needs to write it.  The
+	# record's timestamp is fixed when the delete returns, so every message
+	# can name the record it means.
+	my $keep = sub {
+		my ($result, $error, $files) = @_;
+		return $self->_keep_pending_terminate({
+			(map {($_ => $audit_data{$_})} qw/started flags reason delete_rc timestamp/),
+			result => $result,
+			(defined($error) ? (error => $error) : ()),
+		}, $files);
+	};
+	my $keep_first = sub {
+		my ($files) = @_;
+		return if $dryrun;
+		$audit_data{timestamp} = Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT);
+		my $deleted = defined($audit_data{delete_rc}) && $audit_data{delete_rc} == 0;
+		$keep->(
+			$deleted ? Genesis::Env::Deployment::action_post_failed : Genesis::Env::Deployment::action_failed,
+			$deleted
+				? "The deployment was deleted, but the terminate stopped before it finished, so its clean-up may not have run."
+				: "The delete did not finish, and the terminate stopped before its record was written.",
+			$files
+		);
+	};
+
 	my $results = {};
 	if ($self->use_create_env) {
 		$self->notify("preparing to delete a create-env environment...");
@@ -7172,10 +7202,17 @@ sub terminate {
 				? $self->deployment_cache_path_lookup('store')
 				: undef,
 		);
+		$audit_data{delete_rc} = $rc unless $dryrun;
 		# A partial delete leaves a state file that is the only account of
 		# what still exists, and the next terminate needs it together with
-		# the manifest it was run with, so what delete-env left is staged
-		# before the cache goes.
+		# the manifest it was run with.  It is kept straight from the cache
+		# before anything else can fail, and then staged before the cache
+		# goes.
+		$keep_first->({
+			map {($_ => $self->deployment_cache_path_lookup($_))}
+			grep {my $file = $self->deployment_cache_path_lookup($_); -f $file && -s $file}
+			qw/manifest vars state store/
+		});
 		unless ($dryrun) {
 			for my $type (qw/manifest vars state store/) {
 				my $file = $self->deployment_cache_path_lookup($type);
@@ -7195,7 +7232,6 @@ sub terminate {
 		}
 		$self->deployment_cache_cleanup;
 		$ok = ($rc == 0);
-		$audit_data{delete_rc} = $rc unless $dryrun;
 		$results->{delete_env} = {
 			msg => $out,
 			rc  => $rc
@@ -7205,6 +7241,7 @@ sub terminate {
 		my ($out, $rc) = $self->bosh->delete_deployment(%opts);
 		$ok = ($rc == 0);
 		$audit_data{delete_rc} = $rc unless $dryrun;
+		$keep_first->({});
 		$results->{delete_deployment} = {
 			msg => $out,
 			rc => $rc
@@ -7215,7 +7252,14 @@ sub terminate {
 		if ($ok) {
 			if ($clean_up{resources} ) {
 				$self->notify("cleaning up any unused resources...");
-				$ok = $self->bosh->cleanup(%opts, env => $self, all => 1) ? 1 : 2;
+				# The deployment is gone, so a clean-up that dies is one that
+				# failed, and the terminate goes on to record what it did.
+				my $cleaned = eval { $self->bosh->cleanup(%opts, env => $self, all => 1) };
+				if (my $cleanup_error = $@) {
+					die $cleanup_error if $dryrun;
+					error("\nCleaning up unused resources failed: %s", _error_text($cleanup_error));
+				}
+				$ok = $cleaned ? 1 : 2;
 				warning("\n".
 					"The contents above is a summary of the resources currently unused ".
 					"by any deployment. Further resources may become unused once this ".
@@ -7232,30 +7276,10 @@ sub terminate {
 	# leaves a post-failed record that says the environment is terminated,
 	# cleared exodus data, and no local state copy, and the command then
 	# stops with that step's error.  What failed is kept in $later, and the
-	# clean-up that had not run by then is left as it was.  The record's
-	# timestamp is fixed now, so every message can name the record it means.
+	# clean-up that had not run by then is left as it was.
 	my $deleted = !$dryrun && defined($audit_data{delete_rc}) && $audit_data{delete_rc} == 0;
-	$audit_data{timestamp} = Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT) unless $dryrun;
+	$audit_data{timestamp} //= Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT) unless $dryrun;
 
-	# What the record will say is kept outside the work path until it is
-	# written, first as it stands now, and then as it finally is just before
-	# the write, so a write that fails, or a terminate that stops on its
-	# way, leaves the next terminate or deploy what it needs to write it.
-	my $keep = sub {
-		my ($result, $error, $files) = @_;
-		return $self->_keep_pending_terminate({
-			(map {($_ => $audit_data{$_})} qw/started flags reason delete_rc timestamp/),
-			result => $result,
-			(defined($error) ? (error => $error) : ()),
-		}, $files);
-	};
-	$keep->(
-		$deleted ? Genesis::Env::Deployment::action_post_failed : Genesis::Env::Deployment::action_failed,
-		$deleted
-			? "The deployment was deleted, but the terminate stopped before it finished, so its clean-up may not have run."
-			: "The delete did not finish, and the terminate stopped before its record was written.",
-		$staged
-	) unless $dryrun;
 	my $read_log = $dryrun ? '' : sprintf(
 		"genesis %s info %s --print-artifact log", $self->name, $audit_data{timestamp}
 	);

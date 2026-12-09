@@ -14,6 +14,7 @@ use Test::Exit;
 use Cwd qw/cwd abs_path/;
 use Time::Piece;
 use File::Path qw/rmtree/;
+use JSON::PP qw/decode_json/;
 
 # Initialize Genesis
 use_ok 'Genesis::Config';
@@ -155,7 +156,7 @@ sub reset_secrets {
 }
 
 subtest 'terminate workflow' => sub {
-	plan tests => 15;
+	plan tests => 16;
 
 	my $vault_target = vault_ok;
 	Service::Vault->clear_all();
@@ -1550,6 +1551,111 @@ EOH
 			$env->deployments->reset;
 			delete $env->{deployment_state};
 		};
+	};
+
+	# ------------------------------------------------------------------
+	# Subtest 13: a kept terminate, and what has happened since
+	# ------------------------------------------------------------------
+	# A kept outcome written by hand, as a terminate whose record could not
+	# be written leaves it, timed now unless the row says otherwise.
+	my $kept_terminate = sub {
+		my (%r) = @_;
+		rmtree($pending_dir) if -d $pending_dir;
+		mkdir_or_fail($pending_dir);
+		my $kept = {
+			started   => localtime->strftime('%Y-%m-%d %H:%M:%S %z'),
+			flags     => '--force --yes',
+			reason    => 'kept by hand',
+			delete_rc => 0,
+			result    => 'success',
+			timestamp => localtime->strftime('%Y%m%d%H%M%S'),
+			artifacts => {},
+			%r,
+		};
+		put_file("$pending_dir/record.json", JSON::PP->new->canonical->encode($kept));
+		return $kept->{timestamp};
+	};
+	my $flat = sub { $_[0] =~ s/\s+/ /gr };
+	my $has_secret = sub { $env->vault->has($env->secrets_base.$_[0], $_[1]) };
+	my $exodus_left = sub {
+		my $exodus = scalar($env->exodus_lookup('.', {}));
+		return ref($exodus) eq 'HASH' && keys %$exodus;
+	};
+	my $cut_short = "The deployment was deleted, but removing its secrets failed afterwards: ".
+		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
+
+	subtest "a kept terminate, and what has happened since" => sub {
+		plan tests => 2;
+
+		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
+			plan tests => 6;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			rmtree($pending_dir) if -d $pending_dir;
+			my $count = scalar(deployment_lookup($env));
+			no warnings 'redefine';
+			local *Service::BOSH::Director::cleanup = sub { die "the director went away\n" };
+			my ($rc, $out, $err) = $terminate->(resources => 1);
+			diag("terminate died: $err") if $err;
+			ok(!$err, "the terminate does not die");
+			like($out, qr/the director went away/, "it shows the clean-up's error");
+			is(scalar(deployment_lookup($env)), $count + 1, "a record is written");
+			is($newest->()->result, 'post-failed', "and it says a step after the delete failed");
+			is($env->deployment_state, 'terminated', "the environment reads as terminated");
+			ok(!-d $pending_dir, "and nothing is left kept");
+		};
+
+		subtest "a copy that dies after delete-env leaves the outcome kept" => sub {
+			plan tests => 6;
+			$deployed_create_env->(qq({"current_vm_cid":"vm-before"}\n));
+			$env->top->config->set('manifest_store', 'hybrid');
+			my $stage = $env->workpath('terminate');
+			my $copy = \&Genesis::Env::copy_or_fail;
+			my %handed;
+			my ($rc, $out, $err);
+			{
+				no warnings 'redefine';
+				local *Genesis::Env::copy_or_fail = sub {
+					die "No space left on device\n" if index($_[1], $stage) == 0;
+					return $copy->(@_);
+				};
+				($rc, $out, $err) = $create_env_terminate->(\%handed,
+					delete_rc => 1, left_state => qq({"current_vm_cid":"vm-partial"}\n));
+			}
+			ok(!defined($rc), "the terminate stops");
+			like("$err", qr/No space left on device/, "with the copy's error");
+			ok(-f "$pending_dir/record.json", "and the outcome was kept before the copy");
+
+			sleep 1;
+			%handed = ();
+			($rc, $out, $err) = $create_env_terminate->(\%handed);
+			diag("terminate died: $err") if $err;
+			ok($rc, "the next terminate succeeds");
+			is($handed{state}, qq({"current_vm_cid":"vm-partial"}\n), "and hands delete-env what the failed one left");
+			ok(!-d $pending_dir, "what was kept is removed");
+		};
+
+		# What a deploy from another checkout leaves after a terminate was
+		# kept here: a newer record, exodus data, and a local state copy.
+		my $deployed_since = sub {
+			$kept_terminate->();
+			sleep 1;
+			reset_exodus_data($env, reason => 'deployed elsewhere',
+				timestamp => localtime(time + 2)->strftime('%Y%m%d%H%M%S'));
+			mkdir_or_fail($env->path('.genesis/manifests')) unless -d $env->path('.genesis/manifests');
+			put_file($local_copy->('-state.json'), qq({"current_vm_cid":"vm-live"}\n));
+			return scalar(deployment_lookup($env));
+		};
+		my $untouched = sub {
+			my ($count) = @_;
+			ok(!-d $pending_dir, "the kept terminate is discarded");
+			is(scalar(deployment_lookup($env)), $count, "no record is written");
+			is($env->deployment_state, 'deployed', "the environment still reads as deployed");
+			ok($exodus_left->(), "its exodus data is untouched");
+			my $state_copy = $local_copy->('-state.json');
+			is(-f $state_copy ? slurp($state_copy) : undef, qq({"current_vm_cid":"vm-live"}\n),
+				"and its local state copy is kept");
+		};
+
 	};
 };
 
