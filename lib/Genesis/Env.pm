@@ -5501,7 +5501,19 @@ sub _pre_deploy {
 	if ($self->_deployment_may_affect_secrets_vault()) {
 		# Fetch vault unseal keys if available (for post-deploy unsealing)
 		my ($success, $message, $why) = $self->vault->fetch_unseal_keys($self);
-		if (!$success && ($why // '') eq 'none' && in_controlling_terminal) {
+		my $none_stored = !$success && ($why // '') eq 'none';
+		if ($none_stored && $opts{'dry-run'}) {
+			# A dry run never restarts the vault, so no unseal follows it, and
+			# nobody needs a terminal to type a share into.
+			debug("[[ERROR: >>%s", $message);
+			warning(
+				"No unseal keys are stored at #C{%svault/seal/keys}.  This dry run does ".
+				"not restart the vault, but a real deploy that does will need the ".
+				"vault's key holders to type its threshold of unseal key shares once ".
+				"BOSH finishes, so run that deploy from a terminal with them on hand.",
+				$self->secrets_mount
+			);
+		} elsif ($none_stored && in_controlling_terminal) {
 			# Keys held by people rather than stored: the holders type their
 			# shares after BOSH, in _ensure_vault_ready_for_exodus.
 			debug("[[ERROR: >>%s", $message);
@@ -5513,7 +5525,7 @@ sub _pre_deploy {
 				$self->secrets_mount
 			);
 			$self->{deployment_state}{unseal_keys_from_holders} = 1;
-		} elsif (!$success && ($why // '') eq 'none') {
+		} elsif ($none_stored) {
 			debug("[[ERROR: >>%s", $message);
 			bail(
 				"Cannot proceed with deployment - vault unsealing may be required after ".

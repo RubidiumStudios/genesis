@@ -195,15 +195,16 @@ sub after_deploy {
 		};
 		($log, $stderr, $stdout) = capture_trace {
 			if ($opts{pre_deploy}) {
-				$pre_died = eval {$env->_pre_deploy(); 1} ? '' : $@;
+				$pre_died = eval {$env->_pre_deploy($opts{dry_run} ? ('dry-run' => 1) : ()); 1} ? '' : $@;
 				$pre_state = {%{$env->{deployment_state} // {}}};
-				# BOSH restarts the vault, and every node comes back sealed.
-				unless ($pre_died) {
+				# BOSH restarts the vault, and every node comes back sealed.  A dry
+				# run ends before anything is restarted or unsealed.
+				unless ($pre_died || $opts{dry_run}) {
 					$bosh_ran = 1;
 					$_->{sealed} = 1 for values %$nodes;
 				}
 			}
-			unless ($pre_died) {
+			unless ($pre_died || $opts{dry_run}) {
 				$rc = eval {$env->_ensure_vault_ready_for_exodus($opts{noprompt} // 0)};
 				$died = $@;
 			}
@@ -369,6 +370,28 @@ subtest 'no stored keys and no terminal: the deploy stops before BOSH' => sub {
 	like($got->{pre_died}, qr/terminal/i, 'and the terminal they need to type their shares into');
 	ok(!$got->{bosh_ran}, 'so BOSH never runs');
 	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+};
+
+# A dry run never restarts the vault, so nobody needs to type a share
+# after it.  ocfp-cli and other jobs run it with no terminal.
+subtest 'a dry run with no stored keys and no terminal goes ahead' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, dry_run => 1, terminal => 0);
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok(!$got->{pre_state}{unseal_keys_from_holders}, 'and does not mark the dry run for the key holders');
+	like($got->{terminal}, qr/dry run.*real deploy.*key holders/is,
+		'the operator is warned that a real deploy will need the key holders');
+	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+};
+
+subtest 'a dry run with no stored keys and a terminal warns about the real deploy' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, dry_run => 1);
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok(!$got->{pre_state}{unseal_keys_from_holders}, 'and does not mark the dry run for the key holders');
+	like($got->{terminal}, qr/dry run.*real deploy.*key holders/is,
+		'the warning is about a real deploy, not this one');
+	unlike($got->{terminal}, qr/will be asked/i, 'and does not say that anyone will be asked now');
 };
 
 subtest 'too few stored keys still stops the deploy, terminal or not' => sub {
