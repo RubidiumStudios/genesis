@@ -31,6 +31,7 @@ use Digest::SHA qw/sha1_hex sha256_hex/;
 use Digest::file qw/digest_file_hex/;
 use Encode qw/decode_utf8/;
 use File::Basename qw/basename dirname/;
+use IO::Handle ();
 use File::Path qw/rmtree/;
 use IO::Compress::Gzip qw/gzip $GzipError/;
 use IO::Uncompress::Gunzip qw/gunzip $GunzipError/;
@@ -6664,25 +6665,37 @@ sub _pending_terminate_dir {
 # and state hold credentials.  The next terminate or deploy writes the record
 # from them before it does anything else.  A keep that fails is warned of,
 # and the terminate goes on, because the delete has already happened.
+#
+# The directory that holds every environment's journal carries a .gitignore
+# that ignores everything in it, itself included, so no `git add -A`, the
+# one pipeline-commit runs among them, ever stages what is kept.  Each file
+# is written under a temporary name, flushed to disk, and renamed into
+# place, the record last, so a keep that fails partway leaves the files an
+# earlier keep wrote, and the record that names them, as they were.
 sub _keep_pending_terminate {
 	my ($self, $record, $files) = @_;
 	my $dir = $self->_pending_terminate_dir;
 	my $mask = umask(077);
 	my $kept = eval {
 		mkdir_or_fail($dir, 0700);
+		my $ignore = dirname($dir).'/.gitignore';
+		_replace_pending_terminate_file($ignore, sub {
+			_write_pending_terminate_file($_[0],
+				"# What a terminate keeps until its record is written holds credentials.\n*\n")
+		}) unless -f $ignore;
 		my %artifacts;
 		for my $type (sort keys %{$files // {}}) {
 			my $from = $files->{$type};
 			next unless defined($from) && -f $from;
 			my $to = "$dir/".basename($from);
-			copy_or_fail($from, $to) unless $from eq $to;
-			chmod(0600, $to);
+			_replace_pending_terminate_file($to, sub { copy_or_fail($from, $_[0]) })
+				unless $from eq $to;
 			$artifacts{$type} = basename($to);
 		}
 		my $json = JSON::PP->new->canonical->encode({%$record, artifacts => \%artifacts});
-		mkfile_or_fail("$dir/record.json.new", 0600, $json);
-		rename("$dir/record.json.new", "$dir/record.json")
-			or die "Could not rename $dir/record.json.new: $!\n";
+		_replace_pending_terminate_file("$dir/record.json", sub {
+			_write_pending_terminate_file($_[0], $json)
+		});
 		1;
 	};
 	my $error = $@;
@@ -6693,6 +6706,42 @@ sub _keep_pending_terminate {
 		humanize_path($dir), _error_text($error)
 	) unless $kept;
 	return $kept ? $dir : undef;
+}
+
+# }}}
+# _replace_pending_terminate_file - put a kept file in place whole, or not at all {{{
+#
+# The writer is handed a temporary name next to the file.  What it wrote is
+# flushed to disk, made the owner's alone, and renamed over the file, so the
+# file is either the old one or the new one, never part of either.  A
+# writer that fails takes its partial file with it.
+sub _replace_pending_terminate_file {
+	my ($path, $writer) = @_;
+	my $new = "$path.new";
+	my $ok = eval {
+		unlink $new if -f $new;
+		$writer->($new);
+		chmod(0600, $new) or die "Could not restrict $new: $!\n";
+		open(my $fh, '<', $new) or die "Could not open $new to flush it: $!\n";
+		$fh->sync or die "Could not flush $new to disk: $!\n";
+		close($fh);
+		rename($new, $path) or die "Could not rename $new into place: $!\n";
+		1;
+	};
+	return 1 if $ok;
+	my $error = $@;
+	unlink $new if -f $new;
+	die $error;
+}
+
+# }}}
+# _write_pending_terminate_file - write content to a kept file, checking every step {{{
+sub _write_pending_terminate_file {
+	my ($path, $content) = @_;
+	open(my $fh, '>', $path) or die "Could not open $path for writing: $!\n";
+	print {$fh} $content or die "Could not write $path: $!\n";
+	close($fh) or die "Could not finish writing $path: $!\n";
+	return 1;
 }
 
 # }}}
