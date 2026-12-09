@@ -31,6 +31,7 @@ sub unseal_with {
 	my (%args) = @_;
 	my $vault = Service::Vault->new('https://10.0.0.5', 'ops', 1, '', 1, '/secret/');
 	$vault->{unseal_keys} = [@{$args{keys} // \@KEYS}];
+	$vault->hold_typed_unseal_keys(@{$args{keys} // \@KEYS}) if $args{typed};
 
 	my (@handed, @asked);
 	no warnings 'redefine';
@@ -126,6 +127,18 @@ subtest 'two stored keys are too few when the vault does not state its threshold
 	my ($ok, $message) = fetch_with(keys => [@KEYS[0..1]], status => undef, status_rc => 1);
 	ok(!$ok, 'the keys are refused');
 	like($message, qr/Need at least 3, found 2/, 'since three is what the vault is taken to need');
+};
+
+# Typed shares were asked for by the threshold of the sealed node itself,
+# so they are already the right number, and asking the target again could
+# only get it wrong, for instance when that call fails for a moment.
+subtest 'typed shares are handed over as they are, whatever the target says' => sub {
+	my ($result, $handed, $asked) = unseal_with(
+		keys => [@KEYS[0..1]], typed => 1, status => 'not json at all', status_rc => 1,
+	);
+	is($result->[1], 0, 'the unseal is not refused for holding fewer than three shares');
+	is_deeply($handed->[0], [@KEYS[0..1]], 'both typed shares are handed over');
+	ok(!(grep {/vault status/} @$asked), 'and the target is not asked for its threshold again');
 };
 
 subtest 'no key is ever an argument to safe' => sub {

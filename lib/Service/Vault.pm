@@ -1767,8 +1767,12 @@ sub unseal {
 
 	# safe unseal reads the vault's threshold and asks for that many keys, so
 	# exactly that many are handed to it.  A vault that does not say is
-	# handed three, which is what safe's default of five keys needs.
-	my $threshold = $self->seal_threshold // 3;
+	# handed three, which is what safe's default of five keys needs.  Typed
+	# shares were asked for by a sealed node's own threshold, so they are
+	# already that many, and asking again could only get it wrong.
+	my $threshold = $self->{unseal_keys_typed}
+		? scalar(@{$self->{unseal_keys}})
+		: ($self->seal_threshold // 3);
 	unless (@{$self->{unseal_keys}} >= $threshold) {
 		return ("Insufficient unseal keys available", 1, sprintf(
 			"the vault needs %d unseal keys, but only %d are available",

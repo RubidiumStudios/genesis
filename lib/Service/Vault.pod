@@ -2893,8 +2893,10 @@ Unseals the vault cluster using the unseal keys previously fetched by
 C<fetch_unseal_keys>. C<safe unseal> reads the vault's threshold and asks for
 that many keys, so this reads the same threshold with L</seal_threshold> and
 hands over exactly that many, the first ones held. A vault that does not
-state its threshold is handed three. Holding fewer keys than the threshold
-is an error, and C<safe> is not run. Retries up to three times on failure,
+state its threshold is handed three. Shares held through
+L</hold_typed_unseal_keys> were asked for by a sealed node's own threshold,
+so all of them are handed over, and the threshold is not read again.
+Holding fewer keys than the threshold is an error, and C<safe> is not run. Retries up to three times on failure,
 pausing briefly between attempts but not after the last one.
 
 Returns immediately with success if the vault is already unsealed.
