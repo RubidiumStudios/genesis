@@ -1680,6 +1680,9 @@ sub fetch_unseal_keys {
 			|| $a cmp $b
 	} CORE::keys(%$stored);
 	$self->{unseal_keys} = [map {$stored->{$_}} @names];
+	# Stored keys are the last copy once the vault is sealed, so the break
+	# glass logs them, whatever this object held before.
+	delete($self->{unseal_keys_typed});
 	Genesis::Log::register_secret($_, 'vault-unseal-key') for @{$self->{unseal_keys}};
 	my $key_count = scalar(@{$self->{unseal_keys}});
 
@@ -1694,25 +1697,56 @@ sub fetch_unseal_keys {
 }
 
 # }}}
-# seal_status - the target's seal status, as `vault status` reports it {{{
+# hold_typed_unseal_keys - hold shares that the key holders typed {{{
 #
-# Asks through safe, so the target's own address, TLS settings, and
-# namespace apply.  `vault status` exits 2 for a sealed vault and still
-# prints its status, so the exit code is not consulted.  The status holds
-# no secret.  Returns the decoded status, or undef when the vault did not
-# answer with one.
-sub seal_status {
+# For a vault whose keys are not stored anywhere Genesis can read, the
+# holders type their shares after the deploy, and unseal and unseal_cluster
+# use them exactly as they use fetched keys.  Each one is registered with
+# the logger, as fetch_unseal_keys registers what it reads.  The caller lets
+# them go with drop_unseal_keys once the vault is open.
+sub hold_typed_unseal_keys {
+	my ($self, @keys) = @_;
+	Genesis::Log::register_secret($_, 'vault-unseal-key') for @keys;
+	$self->{unseal_keys} = [@keys];
+	$self->{unseal_keys_typed} = 1;
+	return scalar(@keys);
+}
+
+# }}}
+# drop_unseal_keys - let go of every unseal key this object holds {{{
+sub drop_unseal_keys {
 	my ($self) = @_;
-	my ($out) = $self->query({output => 'reveal', stderr => 0}, 'vault', 'status', '-format=json');
-	my $state = eval {decode_json($out // '')};
+	delete($self->{unseal_keys});
+	delete($self->{unseal_keys_typed});
+	return;
+}
+
+# }}}
+# seal_status - a vault's seal status, from its target or from one node {{{
+#
+# With no node, this asks through safe, so the target's own address, TLS
+# settings, and namespace apply.  `vault status` exits 2 for a sealed vault
+# and still prints its status, so the exit code is not consulted.  With a
+# node, given as for unseal_nodes, it asks that node's own sys/seal-status.
+# The status holds no secret.  Returns the decoded status, or undef when the
+# vault did not answer with one.
+sub seal_status {
+	my ($self, $node) = @_;
+	my $state;
+	if (defined($node)) {
+		$state = $self->_node_request($node, 'GET', 'sys/seal-status');
+	} else {
+		my ($out) = $self->query({output => 'reveal', stderr => 0}, 'vault', 'status', '-format=json');
+		$state = eval {decode_json($out // '')};
+	}
 	return (CORE::ref($state) eq 'HASH' && exists($state->{sealed})) ? $state : undef;
 }
 
 # }}}
 # seal_threshold - how many unseal keys the vault needs {{{
 sub seal_threshold {
-	my ($self) = @_;
-	my $t = (($self->seal_status // {})->{t}) // '';
+	my ($self, $node) = @_;
+	my $t = (($self->seal_status($node) // {})->{t}) // '';
 	return $t =~ /^[1-9][0-9]*$/ ? $t + 0 : undef;
 }
 
@@ -1804,6 +1838,15 @@ sub unseal {
 # holds all of that.
 sub _log_unseal_keys_for_recovery {
 	my ($self, $prefix, $used) = @_;
+	# Typed shares are not the last copy, because each holder still has one.
+	if ($self->{unseal_keys_typed}) {
+		logger->trace(
+			{offset => 1},
+			"%sFailed to unseal vault cluster at #M{%s} - the shares were typed by their holders, so none is logged",
+			$prefix // '', $self->endpoint
+		);
+		return;
+	}
 	logger->trace(
 		{unscrubbed => 1, offset => 1},
 		"%sFailed to unseal vault cluster at #M{%s} - all available keys%s:\n%s",

@@ -2771,14 +2771,74 @@ B<Examples:>
   }
   # Returns: (1, 'Successfully fetched vault unseal keys from ...')
 
+=head2 hold_typed_unseal_keys
+
+  my $count = $vault->hold_typed_unseal_keys(@shares);
+
+Holds unseal key shares that the vault's key holders typed, for a vault whose
+keys are not stored anywhere Genesis can read. L</unseal> and
+L</unseal_cluster> use them exactly as they use keys from
+L</fetch_unseal_keys>. Each share is registered with L<Genesis::Log> under the
+label C<vault-unseal-key>, as fetched keys are, so no log writes it. The
+object also notes that its keys were typed, so that
+L</_log_unseal_keys_for_recovery> never writes them down.
+L</fetch_unseal_keys> clears that note, because stored keys are the last copy
+once the vault is sealed. The caller lets them go with L</drop_unseal_keys>
+once the vault is open.
+
+B<Parameters:>
+
+=over 4
+
+=item @shares
+
+The shares, in the order they were typed.
+
+=back
+
+B<Returns:> The number of shares now held.
+
+B<Examples:>
+
+  $vault->hold_typed_unseal_keys(@shares);
+  my $outcome = $vault->unseal_cluster(90, @nodes);
+  $vault->drop_unseal_keys;
+
+=head2 drop_unseal_keys
+
+  $vault->drop_unseal_keys();
+
+Lets go of every unseal key this object holds, whether fetched or typed. They
+stay registered with L<Genesis::Log>, so a log still strikes them.
+
+B<Returns:> Nothing.
+
+B<Examples:>
+
+  $vault->drop_unseal_keys();
+  # $vault->unseal() now fails with "No unseal keys available"
+
 =head2 seal_status
 
   my $state = $vault->seal_status();
+  my $state = $vault->seal_status($node);
 
-Reads the target's seal status with C<safe vault status -format=json>, so the
-target's own address, TLS settings, and namespace apply. C<vault status> exits
-with 2 for a sealed vault and still prints its status, so the exit code is not
-consulted. The status holds no secret, and its output is traced.
+Reads a vault's seal status. With no C<$node>, it asks the target with
+C<safe vault status -format=json>, so the target's own address, TLS
+settings, and namespace apply. C<vault status> exits with 2 for a sealed
+vault and still prints its status, so the exit code is not consulted. With a
+C<$node>, it asks that node's own C<sys/seal-status> through
+L</_node_request>. The status holds no secret, and its output is traced.
+
+B<Parameters:>
+
+=over 4
+
+=item $node
+
+Optional. One node's address, written as for L</unseal_nodes>.
+
+=back
 
 B<Returns:> The decoded status as a hashref, with C<sealed>, C<t> (the
 threshold), C<n>, and C<progress> among its keys, or C<undef> when the vault
@@ -2789,11 +2849,26 @@ B<Examples:>
   my $state = $vault->seal_status();
   # Returns: {sealed => 1, t => 3, n => 5, progress => 0, ...}
 
+  my $state = $vault->seal_status('10.0.0.6:443');
+  # Returns: that node's status, or undef when it does not answer
+
 =head2 seal_threshold
 
   my $threshold = $vault->seal_threshold();
+  my $threshold = $vault->seal_threshold($node);
 
-Returns how many unseal keys the vault needs, from L</seal_status>.
+Returns how many unseal keys the vault needs, from L</seal_status> of the
+target or of C<$node>.
+
+B<Parameters:>
+
+=over 4
+
+=item $node
+
+Optional. One node's address, written as for L</unseal_nodes>.
+
+=back
 
 B<Returns:> A positive whole number, or C<undef> when the vault did not say.
 
@@ -3142,6 +3217,11 @@ It is a security risk, and the lesser one. It was removed once, on
 is the one place they cannot be read from. The entry is marked
 C<unscrubbed> for L<Genesis::Log>, because the keys are registered
 credentials and the scrub would otherwise strike them.
+
+Shares that the key holders typed, through L</hold_typed_unseal_keys>, are
+never logged. They are not the last copy, because each holder still has
+one, so writing them down would only leave a copy where nobody meant one to
+be. The line still says the unseal failed, and that the shares were typed.
 
 B<Parameters:>
 

@@ -9,7 +9,7 @@ use base 'Genesis::Base'; # for _memoize
 use Genesis; # We import 50% of the functions provided, so more efficient to just use promiscuous import
 use Genesis::State qw/envset under_test in_callback/;
 use Genesis::Term qw/csprintf wrap fix_wrap plain_error decolorize in_controlling_terminal bullet/;
-use Genesis::UI qw/prompt_for_boolean prompt_for_line prompt_for_choice new_prompt_for_choice/;
+use Genesis::UI qw/prompt_for_boolean prompt_for_line prompt_for_choice new_prompt_for_choice prompt_for_password/;
 use Genesis::Commands qw/current_command known_commands/;
 use Genesis::Exit qw/CONFIG UNAVAILABLE/;
 use Genesis::Env::ManifestProvider;
@@ -6039,6 +6039,10 @@ sub _ensure_vault_ready_for_exodus {
 	my @nodes = @{($self->{deployment_state} // {})->{secrets_vault_nodes} // []};
 	my $cluster = @nodes > 1;
 
+	# A vault with no stored keys is unsealed with shares its holders type
+	# now.  They go through the same paths below that stored keys take.
+	my $typed = $self->_ask_holders_for_unseal_keys(@nodes);
+
 	# With Strongbox on, safe unseal walks every node itself, so it stays the
 	# first resort there.  The cluster pass below still finishes the job if
 	# the vault is not ready afterwards, for instance while no leader exists.
@@ -6056,8 +6060,11 @@ sub _ensure_vault_ready_for_exodus {
 		}
 		$status = $self->vault->status;
 	}
+	# Typed shares were asked for because some node was sealed, and the
+	# target answering ok says nothing about the nodes behind it.
 	$status = $self->_unseal_secrets_vault_cluster(@nodes)
-		if $cluster && $status ne 'ok';
+		if $cluster && ($status ne 'ok' || $typed);
+	$self->vault->drop_unseal_keys if $typed;
 	return 1 if $status eq 'ok';
 
 	bail(
@@ -6070,6 +6077,63 @@ sub _ensure_vault_ready_for_exodus {
 	) if $noprompt || !in_controlling_terminal;
 
 	return 0;
+}
+
+# }}}
+# _ask_holders_for_unseal_keys - have the key holders type their shares {{{
+#
+# Only for a deploy that _pre_deploy marked because no unseal keys are
+# stored, and only with a terminal to type into.  When any node of the
+# secrets vault is sealed, its own sys/seal-status gives the threshold, and
+# exactly that many distinct shares are asked for.  Each is registered with
+# the logger as soon as it is read, before anything else can see it.  An
+# empty answer, which is also what the end of input gives, stops the asking,
+# and no partial set is ever submitted.  Returns 1 when the vault now holds
+# the shares, or 0 when nothing was asked or the asking stopped short.
+sub _ask_holders_for_unseal_keys {
+	my ($self, @nodes) = @_;
+	return 0 unless ($self->{deployment_state} // {})->{unseal_keys_from_holders};
+	return 0 unless in_controlling_terminal;
+
+	my $vault = $self->vault;
+	my @sealed = grep {$_ && $_->{sealed}} map {$vault->seal_status($_)} (@nodes ? @nodes : (undef));
+	return 0 unless @sealed;
+	my ($threshold) = grep {/^[1-9][0-9]*$/} map {$_->{t} // ''} @sealed;
+	unless ($threshold) {
+		error(
+			"The vault is sealed, but it did not report how many unseal key ".
+			"shares it needs, so its key holders cannot be asked for them."
+		);
+		return 0;
+	}
+
+	$self->notify(
+		"vault is sealed, and no unseal keys are stored for it - %s of its key ".
+		"holders must each enter a share to unseal it.",
+		$threshold
+	);
+	my @shares;
+	while (@shares < $threshold) {
+		my $share = prompt_for_password(sprintf(
+			"Unseal key share %d of %d", scalar(@shares) + 1, $threshold
+		)) // '';
+		$share =~ s/^\s+|\s+$//g;
+		Genesis::Log::register_secret($share, 'vault-unseal-key');
+		unless (length($share)) {
+			error(
+				"No share was entered, so the vault stays sealed, and no share ".
+				"entered so far has been used."
+			);
+			return 0;
+		}
+		if (grep {$_ eq $share} @shares) {
+			warning("That share was already entered.  Each share must come from a different key holder.");
+			next;
+		}
+		push @shares, $share;
+	}
+	$vault->hold_typed_unseal_keys(@shares);
+	return 1;
 }
 
 # }}}
