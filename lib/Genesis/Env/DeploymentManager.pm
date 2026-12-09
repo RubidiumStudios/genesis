@@ -173,6 +173,24 @@ sub current_state {
 }
 # }}}
 
+# terminated_without_record - the deploy a terminate left no record over {{{
+#
+# An older Genesis removed a terminate's exodus data and then failed to write
+# the terminate's record, so the history still ends in the deploy before it.
+# The newest record that settles the state is that deploy, and the exodus
+# data it wrote is gone.
+sub terminated_without_record {
+	my ($self) = @_;
+	for my $deployment ($self->all) {
+		return undef if $deployment->deleted_deployment;
+		next unless $deployment->action eq 'deploy' && $deployment->succeeded;
+		my $exodus_data = $self->env->exodus_lookup('.', {});
+		return (ref($exodus_data) eq 'HASH' && keys %$exodus_data) ? undef : $deployment;
+	}
+	return undef;
+}
+# }}}
+
 # build - build a new deployment audit object {{{
 sub build {
 	my ($self, $action, $result, %options) = @_;

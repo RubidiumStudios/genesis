@@ -1069,6 +1069,42 @@ sub deployment_state {
 }
 
 # }}}
+# warn_terminated_without_record - warn of a terminate an older Genesis never recorded {{{
+#
+# Such an environment reads as deployed, and a create-env deploy of it starts
+# from the state of a VM that may be gone.  It is a warning and never a
+# refusal: the same signature can also mean a deploy whose exodus write was
+# lost, and only the operator knows which.  The check itself never stops the
+# command it runs in, so a history it cannot read is left to the readers
+# that need it.
+sub warn_terminated_without_record {
+	my ($self) = @_;
+	my $deploy = eval { $self->deployments->terminated_without_record };
+	if (my $err = $@) {
+		debug("Could not check %s for a terminate left unrecorded: %s", $self->name, _error_text($err));
+		return undef;
+	}
+	return undef unless $deploy;
+
+	my $when = eval { $deploy->completed('%Y/%m/%d %H:%M:%S') } // $deploy->timestamp;
+	warning(
+		"\nThe exodus data of #C{%s} is gone, but the newest successful record in its ".
+		"deployment history is still the deploy at %s, so Genesis reads it as deployed.  ".
+		"An earlier Genesis left environments like this when it removed a terminate's ".
+		"exodus data and then failed to write the terminate's record.%s\n\n".
+		"If #C{%s} was terminated, run #C{genesis %s terminate} with this Genesis to ".
+		"write the missing record.",
+		$self->name, $when,
+		$self->use_create_env
+			? "  Until that record is written, a deploy hands #C{bosh create-env} the state ".
+			  "file from that deploy, which can name a VM and a disk that no longer exist."
+			: '',
+		$self->name, $self->name
+	);
+	return $deploy;
+}
+
+# }}}
 # is_bosh_director - returns true if the environment represents a BOSH director deployment {{{
 sub is_bosh_director {
 	my $self = shift;
@@ -5362,6 +5398,10 @@ sub deploy {
 		}
 		$self->_record_pending_terminate($pending);
 	}
+
+	# A terminate an older Genesis never recorded is warned of, and the deploy
+	# goes on, because only the operator knows whether the deployment is gone.
+	$self->warn_terminated_without_record;
 
 	# TODO: Support the --resume option to resume a deployment
 	$self->deployment_cache_setup;

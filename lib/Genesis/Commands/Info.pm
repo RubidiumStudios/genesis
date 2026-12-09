@@ -42,6 +42,10 @@ sub information {
 		$env->download_required_configs(@hooks);
 	}
 
+	# A terminate an older Genesis never recorded leaves the environment
+	# reading as deployed, so info says so before it shows that deploy.
+	$env->warn_terminated_without_record;
+
 	my $out = sprintf(
 		"\n#c{%s}\n\n#C{%s Deployment for Environment '}#M{%s}#C{'}\n\n",
 		"=" x terminal_width, uc($env->type), $env->name
