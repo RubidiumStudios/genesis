@@ -118,7 +118,7 @@ sub after_deploy {
 		return 1 if $who ne 'target' && defined($opts{node_silent_after}) && $calls >= $opts{node_silent_after};
 		my $for = $who eq 'target'
 			? $opts{target_silent_for} // $opts{silent_for}
-			: $opts{node_silent_for} // $opts{silent_for};
+			: ($opts{silent_nodes} // {})->{$who} // $opts{node_silent_for} // $opts{silent_for};
 		return ($calls < ($for // 0));
 	};
 	{
@@ -394,6 +394,27 @@ subtest 'the key holders are asked again only a bounded number of times' => sub 
 	is($got->{rc}, 0, 'and the vault is reported not ready, as after any deploy that leaves it sealed');
 	my $seen = $got->{log}.$got->{terminal}.$got->{died};
 	ok(!(grep {index($seen, $_) >= 0} @WRONG), 'showing no share');
+};
+
+# Once the shares are let go, nobody can open a node that is still sealed
+# without gathering the key holders again, so the operator is told which.
+subtest 'a node still sealed when the shares are let go is named' => sub {
+	local $ENV{GENESIS_VAULT_LEADER_WAIT} = 30;
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..1]],
+		silent_nodes => {$NODES[2] => 1_000_000});
+	is($got->{rc}, 1, 'the vault is ready for the exodus write, with a quorum open');
+	ok($nodes->{$NODES[2]}{sealed}, 'though the node that never answered is still sealed');
+	like($got->{terminal}, qr/\Q$NODES[2]\E.{0,40}still sealed/is, 'and the warning names it');
+	like($got->{terminal}, qr/key holders.*by hand/is, 'saying that the key holders must open it themselves');
+	unlike($got->{terminal}, qr/\Q$NODES[0]\E[^\n]*still sealed/i, 'and naming no node that opened');
+	ok(!@{$got->{keys_after} // []}, 'the shares are let go all the same');
+};
+
+subtest 'no warning when every node opens' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [@SHARES[0..1]]);
+	unlike($got->{terminal}, qr/by hand/i, 'nothing is said about opening a node by hand');
 };
 
 subtest 'stored keys are used as before, with no prompt' => sub {

@@ -6138,6 +6138,16 @@ sub _ensure_vault_ready_for_exodus {
 			# Only a node that judged the full set of shares and turned it down
 			# shows that one was wrong.
 			$rejected = (grep {$_->{rejected}} @{$outcome->{nodes} // []}) ? 1 : 0;
+			# The shares are about to go, and nobody can open a node that is
+			# still sealed without gathering the key holders again.
+			my @sealed = map {$_->{address}} grep {!$_->{unsealed}} @{$outcome->{nodes} // []};
+			warning(
+				"Vault %s %s %s still sealed, and Genesis is now letting the key holders' ".
+				"shares go.  The vault works while a quorum is open, but with less ".
+				"room for a node to fail, so have the key holders unseal %s by hand.",
+				@sealed == 1 ? 'node' : 'nodes', join(', ', map {"#C{$_}"} @sealed),
+				@sealed == 1 ? 'is' : 'are', @sealed == 1 ? 'it' : 'them'
+			) if $typed && $status eq 'ok' && @sealed;
 		} else {
 			$rejected = 0;
 		}
