@@ -1585,7 +1585,7 @@ EOH
 		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
 
 	subtest "a kept terminate, and what has happened since" => sub {
-		plan tests => 9;
+		plan tests => 10;
 
 		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
 			plan tests => 6;
@@ -1756,6 +1756,30 @@ EOH
 			ok(-f "$pending_dir/record.json", "what was kept stays");
 			is(scalar(deployment_lookup($env)), $count, "and nothing is recorded");
 			rmtree($pending_dir);
+		};
+
+		subtest "when only the first outcome could be kept, the remedy says so" => sub {
+			plan tests => 6;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			rmtree($pending_dir) if -d $pending_dir;
+			my $copy = \&Genesis::Env::copy_or_fail;
+			my ($rc, $out, $err) = $unwritable->(sub {
+				no warnings 'redefine';
+				local *Genesis::Env::copy_or_fail = sub {
+					die "No space left on device\n" if $_[0] =~ /-output\.log$/;
+					return $copy->(@_);
+				};
+				$terminate->();
+			});
+			ok(!defined($rc), "the terminate stops");
+			like($out, qr/could not keep the outcome/, "it warns that the final outcome was not kept");
+			like($flat->("$err"), qr/kept from right after the delete/,
+				"and the remedy says the outcome kept is the one from right after the delete");
+			is(decode_json(slurp("$pending_dir/record.json"))->{result}, 'post-failed', "which is what was kept");
+			($rc, $out, $err) = $terminate->();
+			diag("terminate died: $err") if $err;
+			ok($rc, "the next terminate finishes the job");
+			ok(!-d $pending_dir, "and nothing is left kept");
 		};
 
 	};

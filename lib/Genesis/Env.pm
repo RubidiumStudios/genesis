@@ -6707,6 +6707,9 @@ sub _keep_pending_terminate {
 		"record is written: %s",
 		humanize_path($dir), _error_text($error)
 	) unless $kept;
+	# A keep that fails leaves the one before it, which the remedy then says
+	# is what the record will be written from.
+	$self->{__pending_terminate_keep_failed} = !$kept && -f "$dir/record.json" ? 1 : 0;
 	return $kept ? $dir : undef;
 }
 
@@ -6793,8 +6796,14 @@ sub _unrecorded_terminate_remedy {
 		"from what was kept before it does anything else, so it neither runs the ".
 		"kit's hooks again nor hands #C{bosh} the state from before this ".
 		"termination, and it finishes any clean-up this termination left, as its ".
-		"own options ask.  A #C{genesis %s deploy} writes the record first as well.",
-		humanize_path($dir), $self->_terminate_rerun_command, $self->name
+		"own options ask.  A #C{genesis %s deploy} writes the record first as well.%s",
+		humanize_path($dir), $self->_terminate_rerun_command, $self->name,
+		$self->{__pending_terminate_keep_failed}
+			? "\n\nThe last outcome of this termination could not be kept, so what is there ".
+			  "is the outcome kept from right after the delete.  The record written from it ".
+			  "says only what was known then, so after a delete that went through, it says ".
+			  "that the clean-up may not have run."
+			: ''
 	) if -f "$dir/record.json";
 	return sprintf(
 		"Until the record exists, Genesis treats #C{%s} as deployed.  Fix the Vault ".
