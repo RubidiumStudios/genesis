@@ -7121,7 +7121,14 @@ sub _terminate_clean_up {
 		if ($results->{error}) {
 			info("#r{error!}");
 			$state->{secrets_left} = 1;
-			$opts{on_secrets_failed}->($kinds) if $opts{on_secrets_failed};
+			# A caller that fails to note this is warned of, so its error is
+			# never taken for the secrets removal's own.
+			if ($opts{on_secrets_failed}) {
+				eval { $opts{on_secrets_failed}->($kinds); 1 } or warning(
+					"\nThe failure to remove the %s secrets could not be noted in the ".
+					"termination log: %s", $kinds, _error_text($@)
+				);
+			}
 		} else {
 			info("#g{done.}");
 		}

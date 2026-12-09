@@ -1585,7 +1585,7 @@ EOH
 		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
 
 	subtest "a kept terminate, and what has happened since" => sub {
-		plan tests => 10;
+		plan tests => 11;
 
 		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
 			plan tests => 6;
@@ -1782,6 +1782,26 @@ EOH
 			ok(!-d $pending_dir, "and nothing is left kept");
 		};
 
+		subtest "a log that cannot be written is not blamed on the secrets" => sub {
+			plan tests => 4;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			reset_secrets($env);
+			rmtree($pending_dir) if -d $pending_dir;
+			no warnings 'redefine';
+			local *Genesis::Env::Secrets::Plan::_remove_secrets = sub {
+				return ({ok => 1, error => 1}, "generated secrets removed");
+			};
+			my $save = \&Genesis::Env::_save_deploy_log;
+			local *Genesis::Env::_save_deploy_log = sub {
+				die "the log disk is full\n" if ($_[4] // '') =~ /secrets failed/;
+				return $save->(@_);
+			};
+			my ($rc, $out, $err) = $terminate->(secrets => 1);
+			ok(!defined($rc), "the terminate stops");
+			like("$err", qr/remove-secrets/, "and gives the command that removes the secrets");
+			like($newest->()->error, qr/secrets were not all removed/, "the record says the secrets were not removed");
+			unlike($newest->()->error, qr/log disk is full/, "and does not give the log's error as the secrets'");
+		};
 	};
 };
 
