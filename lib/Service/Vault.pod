@@ -3037,7 +3037,9 @@ more keys than were fetched, or had no keys fetched at all. A node that stays
 sealed after judging at least one full round of keys and turning it down,
 in this pass or an earlier one, also carries C<rejected> set to C<1>. Only
 such a node shows that a key is wrong, since a round cut short or a node
-that never answered says nothing about the keys.
+that never answered says nothing about the keys. A sealed node that no later
+pass could open, because it turned down every round, needed more keys than
+were fetched, or had none fetched, carries C<final> set to C<1>.
 
 B<Examples:>
 
@@ -3088,7 +3090,10 @@ C<$timeout> seconds of wall-clock time. No request starts after the deadline,
 and each one is capped at the time that remains. It runs L</unseal_nodes> over
 every node, and while fewer than a quorum are open it pauses a few seconds and
 asks the closed nodes again, since a node may still be starting. A round of
-keys that failed on a node is never sent to it again. Once a quorum is open it
+keys that failed on a node is never sent to it again. A node that has turned
+down every round, or that needs more keys than are held, is not asked again,
+and once no closed node is left that another pass could open, the waiting
+stops, so a wrong key does not cost the whole bound. Once a quorum is open it
 waits for an active node with L</wait_for_active_node> and then, if time
 remains, gives any node that is still closed one more try, so the cluster ends
 fully unsealed whenever every node can be reached in time. Without a quorum

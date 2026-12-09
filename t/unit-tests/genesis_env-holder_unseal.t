@@ -357,6 +357,7 @@ subtest 'a wrong share on a cluster lets the key holders enter their shares agai
 	like($got->{terminal}, qr/still sealed.*again/is, 'and the holders are told why');
 	like($got->{terminal}, qr/turned it down, so at least one of them was wrong/is,
 		'which is that a node judged the full set and turned it down');
+	cmp_ok($got->{waited}, '<', 30, 'and they are asked without waiting out the bound first');
 	ok(!(grep {$_->{sealed}} values %$nodes), 'every node is unsealed with the second set');
 	is($got->{rc}, 1, 'the vault is ready for the exodus write');
 	ok(!@{$got->{keys_after} // []}, 'and no share is held afterwards');

@@ -1942,11 +1942,12 @@ sub unseal_nodes {
 			next;
 		}
 		unless (@keys) {
-			$result->{message} = 'sealed, and no unseal keys were fetched';
+			@$result{qw/message final/} = ('sealed, and no unseal keys were fetched', 1);
 			next;
 		}
 		my $threshold = ($state->{t} // '') =~ /^[1-9][0-9]*$/ ? $state->{t} : 3;
 		if ($threshold > @keys) {
+			$result->{final} = 1;
 			$result->{message} = sprintf(
 				'sealed, and it needs %d unseal keys where only %d were fetched',
 				$threshold, scalar(@keys)
@@ -2006,8 +2007,10 @@ sub unseal_nodes {
 			$failure = $problem unless $state;
 		}
 		# A node that judged a full round and turned it down has shown that a
-		# key in that round is wrong, which nothing else here can show.
+		# key in that round is wrong, which nothing else here can show.  Once
+		# it has turned down every round, asking it again cannot open it.
 		$result->{rejected} = 1 if !$opened && %{$failed->{$node} // {}};
+		$result->{final} = 1 if !$opened && !$failure && !$cut_short;
 		@$result{qw/unsealed message/} = $opened
 			? (1, 'unsealed')
 			: (0, $failure // ($cut_short
@@ -2024,7 +2027,9 @@ sub unseal_nodes {
 # request starts after the deadline, and each one is capped at the time left.
 # Nodes that are still starting when first asked are asked again every few
 # seconds until a quorum is open, and a round of keys that failed on a node
-# is never sent to it again.  With a quorum, this waits for an active node
+# is never sent to it again.  A node that has turned down every round, or
+# that needs more keys than are held, is not asked again, and when no closed
+# node is left that another pass could open, the waiting stops.  With a quorum, this waits for an active node
 # and then, if time remains, gives any node that is still closed one more
 # try.  Without a quorum no leader can be elected, so it does not wait for
 # one.  Returns a hashref with the per-node results, the active node's
@@ -2042,9 +2047,12 @@ sub unseal_cluster {
 	my %result = map {$_->{address} => $_}
 		$self->unseal_nodes($timeout > 0 ? $pass : {failed_rounds => $pass->{failed_rounds}}, @nodes);
 	my $open = sub {scalar(grep {$result{$_}{unsealed}} @nodes)};
-	my $closed = sub {grep {!$result{$_}{unsealed}} @nodes};
+	# Closed nodes that another pass might still open.  One that has turned
+	# down every round of keys, or that needs more keys than are held, is
+	# left out, since asking it again cannot change anything.
+	my $closed = sub {grep {!$result{$_}{unsealed} && !$result{$_}{final}} @nodes};
 
-	while ($open->() < $quorum && $left->() > 0) {
+	while ($open->() < $quorum && $left->() > 0 && $closed->()) {
 		my $wait = max(0, min(3, $left->()));
 		$self->_pause($wait) if $wait > 0;
 		last if $left->() <= 0;

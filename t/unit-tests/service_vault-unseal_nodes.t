@@ -425,6 +425,23 @@ subtest 'unseal_cluster never repeats a round that already failed on a node' => 
 	cmp_ok($nodes{'10.0.0.5'}{resets} // 0, '<=', 10, 'and the node was reset only ahead of a round');
 };
 
+# A node that has turned down every combination of the keys, or that needs
+# more keys than are held, cannot be opened by asking again.
+subtest 'unseal_cluster stops waiting once no closed node can be opened' => sub {
+	my %nodes = (
+		'10.0.0.5' => sealed_node(accepts => []),
+		'10.0.0.6' => sealed_node(accepts => []),
+		'10.0.0.7' => sealed_node(threshold => 4),
+	);
+	my $start = $CLOCK;
+	my ($result, undef, undef, $pauses) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => [@KEYS[0..2]])->unseal_cluster(90, qw/10.0.0.5 10.0.0.6 10.0.0.7/)
+	});
+	is($result->[0]{open}, 0, 'no node opens');
+	is($pauses, 0, 'and the cluster is not asked again');
+	cmp_ok($CLOCK - $start, '<', 10, 'so the bound is not waited out');
+};
+
 subtest 'unseal_cluster starts nothing after its deadline' => sub {
 	my %nodes = map {$_ => sealed_node(latency => 4)} qw/10.0.0.5 10.0.0.6 10.0.0.7/;
 	my $start = $CLOCK;
