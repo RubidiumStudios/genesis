@@ -6076,31 +6076,41 @@ sub _ensure_vault_ready_for_exodus {
 	my $cluster = @nodes > 1;
 
 	# A vault with no stored keys is unsealed with shares its holders type
-	# now.  They go through the same paths below that stored keys take.
-	my $typed = $self->_ask_holders_for_unseal_keys(@nodes);
+	# now.  They go through the same paths below that stored keys take.  A
+	# wrong share is found out only once the vault has the threshold, and
+	# nobody can tell which share it was, so while a node is still sealed the
+	# holders may enter their shares again, up to three times in all.
+	my ($status, $attempts) = (undef, 3);
+	for my $attempt (1 .. $attempts) {
+		my $typed = $self->_ask_holders_for_unseal_keys(
+			{attempt => $attempt, attempts => $attempts}, @nodes
+		);
 
-	# With Strongbox on, safe unseal walks every node itself, so it stays the
-	# first resort there.  The cluster pass below still finishes the job if
-	# the vault is not ready afterwards, for instance while no leader exists.
-	my $status = $self->vault->status;
-	if ($status eq 'sealed' && (!$cluster || $self->vault->strongbox)) {
-		$self->notify("vault is sealed - attempting to unseal...");
-		my ($out, $rc, $err) = $self->vault->unseal;
-		if ($rc) {
-			error(
-				"Failed to unseal vault: %s\n\n%s", $err || $out,
-				"#Yi{Exodus data update may fail due to sealed vault}"
-			);
-		} else {
-			info('[[  #g@{+} >>Vault unsealed successfully');
-		}
+		# With Strongbox on, safe unseal walks every node itself, so it stays
+		# the first resort there.  The cluster pass below still finishes the
+		# job if the vault is not ready afterwards, for instance while no
+		# leader exists.
 		$status = $self->vault->status;
+		if ($status eq 'sealed' && (!$cluster || $self->vault->strongbox)) {
+			$self->notify("vault is sealed - attempting to unseal...");
+			my ($out, $rc, $err) = $self->vault->unseal;
+			if ($rc) {
+				error(
+					"Failed to unseal vault: %s\n\n%s", $err || $out,
+					"#Yi{Exodus data update may fail due to sealed vault}"
+				);
+			} else {
+				info('[[  #g@{+} >>Vault unsealed successfully');
+			}
+			$status = $self->vault->status;
+		}
+		# Typed shares were asked for because some node was sealed, and the
+		# target answering ok says nothing about the nodes behind it.
+		$status = $self->_unseal_secrets_vault_cluster(@nodes)
+			if $cluster && ($status ne 'ok' || $typed);
+		$self->vault->drop_unseal_keys if $typed;
+		last unless $typed && $status ne 'ok';
 	}
-	# Typed shares were asked for because some node was sealed, and the
-	# target answering ok says nothing about the nodes behind it.
-	$status = $self->_unseal_secrets_vault_cluster(@nodes)
-		if $cluster && ($status ne 'ok' || $typed);
-	$self->vault->drop_unseal_keys if $typed;
 	return 1 if $status eq 'ok';
 
 	bail(
@@ -6124,10 +6134,14 @@ sub _ensure_vault_ready_for_exodus {
 # exactly that many distinct shares are asked for.  Each is registered with
 # the logger as soon as it is read, before anything else can see it.  An
 # empty answer, which is also what the end of input gives, stops the asking,
-# and no partial set is ever submitted.  Returns 1 when the vault now holds
-# the shares, or 0 when nothing was asked or the asking stopped short.
+# and no partial set is ever submitted.  An optional leading hashref names
+# the attempt and how many are allowed, so that a later attempt says why the
+# holders are being asked again.  Returns 1 when the vault now holds the
+# shares, or 0 when nothing was asked or the asking stopped short.
 sub _ask_holders_for_unseal_keys {
-	my ($self, @nodes) = @_;
+	my $self = shift;
+	my $opts = ref($_[0]) eq 'HASH' ? shift : {};
+	my @nodes = @_;
 	return 0 unless ($self->{deployment_state} // {})->{unseal_keys_from_holders};
 	return 0 unless in_controlling_terminal;
 
@@ -6155,11 +6169,20 @@ sub _ask_holders_for_unseal_keys {
 		return 0;
 	}
 
-	$self->notify(
-		"vault is sealed, and no unseal keys are stored for it - %s of its key ".
-		"holders must each enter a share to unseal it.",
-		$threshold
-	);
+	if (($opts->{attempt} // 1) > 1) {
+		warning(
+			"The vault is still sealed after the shares were used, so at least ".
+			"one of them was wrong.  The key holders may each enter their share ".
+			"again, for attempt %d of %d.  An empty answer stops the asking.",
+			$opts->{attempt}, $opts->{attempts} // $opts->{attempt}
+		);
+	} else {
+		$self->notify(
+			"vault is sealed, and no unseal keys are stored for it - %s of its key ".
+			"holders must each enter a share to unseal it.",
+			$threshold
+		);
+	}
 	my @shares;
 	while (@shares < $threshold) {
 		my $share = prompt_for_password(sprintf(

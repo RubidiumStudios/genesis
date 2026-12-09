@@ -285,6 +285,43 @@ subtest 'an empty answer stops the asking and leaves the vault sealed' => sub {
 	ok(!mentions_a_share($got->{log}.$got->{terminal}.$got->{died}), 'and showing none');
 };
 
+# A share that is well formed but wrong is found out only once the vault
+# has the threshold, and nobody can tell which share it was.  While the
+# terminal is still there, the key holders may enter their shares again,
+# a bounded number of times, rather than leave the vault sealed.
+my @WRONG = map {fake_secret("wrong-share-$_")} 1..2;
+
+subtest 'a wrong share on a cluster lets the key holders enter their shares again' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [$WRONG[0], $SHARES[1], $SHARES[0], $SHARES[1]]);
+	is($got->{died}, '', 'nothing bails');
+	is(scalar(@{$got->{prompts}}), 4, 'the threshold of shares is asked for a second time');
+	like($got->{terminal}, qr/still sealed.*again/is, 'and the holders are told why');
+	ok(!(grep {$_->{sealed}} values %$nodes), 'every node is unsealed with the second set');
+	is($got->{rc}, 1, 'the vault is ready for the exodus write');
+	ok(!@{$got->{keys_after} // []}, 'and no share is held afterwards');
+	my $seen = $got->{log}.$got->{terminal};
+	ok(!mentions_a_share($seen) && !(grep {index($seen, $_) >= 0} @WRONG), 'no share, right or wrong, reaches the trace or the terminal');
+};
+
+subtest 'a wrong share on a single node lets the key holders enter their shares again' => sub {
+	my $nodes = cluster(nodes => [$NODES[0]], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, nodes => [], answers => [$WRONG[0], $SHARES[1], $SHARES[0], $SHARES[1]]);
+	is(scalar(@{$got->{prompts}}), 4, 'the threshold of shares is asked for a second time');
+	is($got->{rc}, 1, 'and the vault is ready');
+	is_deeply($got->{handed}[-1], [@SHARES[0..1]], 'safe unseal is handed the second set');
+};
+
+subtest 'the key holders are asked again only a bounded number of times' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 2);
+	my $got = after_deploy(cluster => $nodes, answers => [(@WRONG) x 5], noprompt => 1);
+	is(scalar(@{$got->{prompts}}), 6, 'three sets of shares are asked for, and no more');
+	ok(!(grep {!$_->{sealed}} values %$nodes), 'the vault stays sealed');
+	like($got->{died}, qr/re-run this deploy/i, 'and the deploy ends as any other sealed vault does');
+	my $seen = $got->{log}.$got->{terminal}.$got->{died};
+	ok(!(grep {index($seen, $_) >= 0} @WRONG), 'showing no share');
+};
+
 subtest 'stored keys are used as before, with no prompt' => sub {
 	my $nodes = cluster(nodes => [@NODES], threshold => 3);
 	my $got = after_deploy(cluster => $nodes, keys_stored => 1);
