@@ -1585,7 +1585,7 @@ EOH
 		"the vault went away.  These clean-up steps did not run: removing its generated secrets.";
 
 	subtest "a kept terminate, and what has happened since" => sub {
-		plan tests => 8;
+		plan tests => 9;
 
 		subtest "a resources clean-up that dies after the delete is still recorded" => sub {
 			plan tests => 6;
@@ -1742,6 +1742,19 @@ EOH
 			like($out, qr/would remove the following generated secrets/, "it lists the secrets it would remove");
 			ok(-f "$pending_dir/record.json", "and keeps what was kept");
 			is(scalar(deployment_lookup($env)), $count, "and records nothing");
+			rmtree($pending_dir);
+		};
+
+		subtest "a dry-run terminate refuses while a failed delete is kept" => sub {
+			plan tests => 3;
+			reset_exodus_data($env, reason => 'kept test deploy');
+			$kept_terminate->(result => 'failed', delete_rc => 1, error => 'The delete did not finish.');
+			my $count = scalar(deployment_lookup($env));
+			my ($rc, $out, $err) = $terminate->(dryrun => 1);
+			like($flat->("$err"), qr/Cannot dry-run a terminate of termination-test until that termination is recorded/,
+				"the dry run refuses");
+			ok(-f "$pending_dir/record.json", "what was kept stays");
+			is(scalar(deployment_lookup($env)), $count, "and nothing is recorded");
 			rmtree($pending_dir);
 		};
 

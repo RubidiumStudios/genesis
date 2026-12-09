@@ -7254,6 +7254,15 @@ sub terminate {
 		# leaves its clean-up to this one, as this one's options ask.
 		return $self->_finish_pending_terminate($pending, \%clean_up, %opts)
 			if $replayed eq 'deleted';
+		# One that did not delete it left what this one starts from, which a
+		# dry run cannot read until the record is written, so it would plan
+		# from the history before that terminate.
+		bail(
+			"Cannot dry-run a terminate of #C{%s} until that termination is recorded, ".
+			"because the terminate that follows it starts from what it left.  A ".
+			"#C{genesis %s deploy}, or a terminate that is not a dry run, records it first.",
+			$self->name, $self->name
+		) if $dryrun;
 	}
 
 	my $ok = undef;
