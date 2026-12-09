@@ -66,9 +66,31 @@ sub give {
 	return state_of($node);
 }
 
+# What _pre_deploy needs around it, none of which matters here.
+{
+	package Test::FakeManifest;
+	sub new { bless {}, shift }
+	sub write_to { 1 }
+	sub redacted { $_[0] }
+	sub type { 'unredacted' }
+}
+{
+	package Test::FakeManifestProvider;
+	sub new { bless {}, shift }
+	sub deployment { Test::FakeManifest->new }
+}
+{
+	package Test::FakeKit;
+	sub new { bless {}, shift }
+	sub provides_service { $_[1] eq 'vault' }
+}
+
 # Runs _ensure_vault_ready_for_exodus against the stand-in cluster, with
 # the holders' answers queued in @answers and a terminal present unless
-# told otherwise.  Hands back what happened.
+# told otherwise.  With pre_deploy, _pre_deploy runs first against the
+# stored keys given, and decides what the deploy is marked for, standing
+# in for BOSH only when it lets the deploy go ahead.  Hands back what
+# happened.
 sub after_deploy {
 	my (%opts) = @_;
 	my $nodes   = $opts{cluster};
@@ -77,16 +99,33 @@ sub after_deploy {
 	my $vault = Service::Vault->new('https://'.($target =~ s/:443$//r), 'ops', 1, '', $opts{strongbox} // 0, '/secret/');
 
 	my $env = bless {__vault => $vault}, 'Genesis::Env';
-	$env->{deployment_state}{secrets_vault_nodes} = $opts{nodes} // [@NODES];
-	$env->{deployment_state}{unseal_keys_from_holders} = 1 unless $opts{keys_stored};
-	$vault->{unseal_keys} = [@SHARES[0..2]] if $opts{keys_stored};
+	unless ($opts{pre_deploy}) {
+		$env->{deployment_state}{secrets_vault_nodes} = $opts{nodes} // [@NODES];
+		$env->{deployment_state}{unseal_keys_from_holders} = 1 unless $opts{keys_stored};
+		$vault->{unseal_keys} = [@SHARES[0..2]] if $opts{keys_stored};
+	}
 
 	my (@prompts, @handed, %registered_at_prompt, $keys_during_unseal);
 	my ($log, $stderr, $stdout);
-	my ($rc, $died);
+	my ($rc, $died, $pre_died, $pre_state, $bosh_ran);
 	{
 		no warnings 'redefine';
 		local *Genesis::Env::vault = sub { $_[0]->{__vault} };
+		local *Genesis::Env::kit   = sub { Test::FakeKit->new };
+		local *Genesis::Env::manifest_lookup = sub {
+			[{name => 'openbao', instances => scalar(keys %$nodes), networks => [
+				{name => 'default', static_ips => [map {s/:443$//r} sort keys %$nodes]}
+			]}]
+		};
+		local *Genesis::Env::manifest_provider = sub { Test::FakeManifestProvider->new };
+		local *Genesis::Env::deployment_cache_path_lookup = sub { "/nonexistent/$_[1]" };
+		local *Genesis::Env::vars_file = sub { undef };
+		local *Genesis::Env::has_hook = sub { 0 };
+		local *Genesis::Env::_reactions = sub { 0 };
+		local *Genesis::Env::_deployment_may_affect_secrets_vault = sub { 1 };
+		local *Genesis::Env::_stop_renewer_for_self_deploy = sub { 0 };
+		local *Genesis::Env::secrets_mount = sub { '/secret/' };
+		local *Service::Vault::get = sub { return {%{$opts{stored} // {}}} };
 		local *Genesis::Env::name  = sub { 'lab-openbao' };
 		local *Genesis::Env::type  = sub { 'openbao' };
 		local *Genesis::Env::in_controlling_terminal = sub { $opts{terminal} // 1 };
@@ -135,15 +174,31 @@ sub after_deploy {
 				give($n, $_) for @keys[0 .. $n->{t} - 1];
 				return $n->{sealed} ? ('unseal failed', 1, '') : ('Vault is now unsealed', 0, '');
 			}
-			return (encode_json(state_of($n)), $n->{sealed} ? 2 : 0, '') if grep {$_ eq 'status'} @args;
+			return (encode_json(state_of($n)), $n->{sealed} ? 2 : 0, '')
+				if grep {$_ eq 'vault'} @args;
+			return (join("\n", map {
+				sprintf("https://%s is %s", s/:443$//r, $nodes->{$_}{sealed} ? 'sealed' : 'unsealed')
+			} sort keys %$nodes), 0, '') if grep {$_ eq 'status'} @args;
 			return ('', 1, '');
 		};
 		($log, $stderr, $stdout) = capture_trace {
-			$rc = eval {$env->_ensure_vault_ready_for_exodus($opts{noprompt} // 0)};
-			$died = $@;
+			if ($opts{pre_deploy}) {
+				$pre_died = eval {$env->_pre_deploy(); 1} ? '' : $@;
+				$pre_state = {%{$env->{deployment_state} // {}}};
+				# BOSH restarts the vault, and every node comes back sealed.
+				unless ($pre_died) {
+					$bosh_ran = 1;
+					$_->{sealed} = 1 for values %$nodes;
+				}
+			}
+			unless ($pre_died) {
+				$rc = eval {$env->_ensure_vault_ready_for_exodus($opts{noprompt} // 0)};
+				$died = $@;
+			}
 		};
 	}
 	return {
+		pre_died => $pre_died, pre_state => $pre_state, bosh_ran => $bosh_ran,
 		rc => $rc, died => $died, prompts => \@prompts, handed => \@handed,
 		registered => \%registered_at_prompt, keys_during_unseal => $keys_during_unseal,
 		keys_after => $vault->{unseal_keys}, log => $log, terminal => $stderr.$stdout,
@@ -234,6 +289,60 @@ subtest 'nothing is asked without a terminal' => sub {
 	my $got = after_deploy(cluster => $nodes, terminal => 0);
 	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked');
 	like($got->{died}, qr/re-run this deploy/i, 'and the sealed vault ends the deploy as before');
+};
+
+# ===========================================================================
+# _pre_deploy, with no stored keys
+#
+# A deploy that may restart its own secrets vault reads the vault's unseal
+# keys first.  When none are stored, a run with a terminal goes ahead and
+# says before BOSH runs that the key holders will be asked after it.  A run
+# with no terminal, such as a CI job, stops before BOSH, because nobody
+# could type a share after it, and it says so.
+# ===========================================================================
+
+subtest 'no stored keys and a terminal: the deploy goes ahead and the holders unseal every node' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, answers => [@SHARES[2..4]]);
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok($got->{bosh_ran}, 'so BOSH runs');
+	ok($got->{pre_state}{unseal_keys_from_holders}, 'with the deploy marked for its key holders');
+	is_deeply($got->{pre_state}{secrets_vault_nodes}, [@NODES], 'and the nodes recorded while the vault still answered');
+	like($got->{terminal}, qr/no unseal keys are stored.*key holders.*after/is,
+		'the operator is told before BOSH runs that the holders will be asked afterwards');
+	is(scalar(@{$got->{prompts}}), 3, 'after BOSH, exactly the threshold of shares is asked for');
+	ok(!(grep {$_->{sealed}} values %$nodes), 'every node is unsealed');
+	is($got->{rc}, 1, 'and the vault is ready for the exodus write');
+	ok(!@{$got->{keys_after} // []}, 'holding no share afterwards');
+	ok(!mentions_a_share($got->{log}.$got->{terminal}), 'and no share reaches the trace or the terminal');
+};
+
+subtest 'no stored keys and no terminal: the deploy stops before BOSH' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, terminal => 0);
+	like($got->{pre_died}, qr/Cannot proceed with deployment/, '_pre_deploy bails');
+	like($got->{pre_died}, qr/key holders/i, 'naming the key holders');
+	like($got->{pre_died}, qr/terminal/i, 'and the terminal they need to type their shares into');
+	ok(!$got->{bosh_ran}, 'so BOSH never runs');
+	is(scalar(@{$got->{prompts}}), 0, 'and nobody is asked');
+};
+
+subtest 'too few stored keys still stops the deploy, terminal or not' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1, stored => {key1 => $SHARES[0], key2 => $SHARES[1]});
+	like($got->{pre_died}, qr/no unseal keys are available/, '_pre_deploy bails as it did');
+	ok(!$got->{bosh_ran}, 'before BOSH runs');
+	ok(!mentions_a_share($got->{pre_died}.$got->{log}.$got->{terminal}), 'showing neither stored key');
+};
+
+subtest 'stored keys: nothing changes' => sub {
+	my $nodes = cluster(nodes => [@NODES], threshold => 3, open => [@NODES]);
+	my $got = after_deploy(cluster => $nodes, pre_deploy => 1,
+		stored => {map {("key".($_ + 1) => $SHARES[$_])} 0..4});
+	is($got->{pre_died}, '', '_pre_deploy does not bail');
+	ok(!$got->{pre_state}{unseal_keys_from_holders}, 'and does not mark the deploy for its key holders');
+	is(scalar(@{$got->{prompts}}), 0, 'nobody is asked after BOSH');
+	ok(!(grep {$_->{sealed}} values %$nodes), 'and the stored keys unseal every node');
 };
 
 done_testing;

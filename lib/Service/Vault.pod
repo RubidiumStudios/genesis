@@ -2758,8 +2758,11 @@ A Genesis environment object that provides the C<secrets_mount> method.
 
 =back
 
-B<Returns:> A two-element list C<($success, $message)>. C<$success> is C<1>
+B<Returns:> The list C<($success, $message, $why)>. C<$success> is C<1>
 on success or C<0> on failure. C<$message> is a human-readable status string.
+C<$why> is C<'none'> only when no keys are stored at all, which tells the
+caller that the Vault's key holders may still type their shares, and it is
+absent otherwise.
 
 B<Examples:>
 
@@ -2770,6 +2773,9 @@ B<Examples:>
     warn "Could not fetch keys: $msg\n";
   }
   # Returns: (1, 'Successfully fetched vault unseal keys from ...')
+
+  my ($ok, $msg, $why) = $vault->fetch_unseal_keys($env);
+  # Returns: (0, 'Vault unseal keys not found at ...', 'none') when nothing is stored
 
 =head2 hold_typed_unseal_keys
 

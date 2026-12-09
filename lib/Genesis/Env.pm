@@ -5499,8 +5499,31 @@ sub _pre_deploy {
 	# Check if this deployment might affect the vault being used for secrets
 	if ($self->_deployment_may_affect_secrets_vault()) {
 		# Fetch vault unseal keys if available (for post-deploy unsealing)
-		my ($success, $message) = $self->vault->fetch_unseal_keys($self);
-		if (!$success) {
+		my ($success, $message, $why) = $self->vault->fetch_unseal_keys($self);
+		if (!$success && ($why // '') eq 'none' && in_controlling_terminal) {
+			# Keys held by people rather than stored: the holders type their
+			# shares after BOSH, in _ensure_vault_ready_for_exodus.
+			debug("[[ERROR: >>%s", $message);
+			warning(
+				"No unseal keys are stored at #C{%svault/seal/keys}.  If this deploy ".
+				"leaves the vault sealed, its key holders will be asked for the ".
+				"vault's threshold of unseal key shares after BOSH finishes, so ".
+				"keep them on hand.",
+				$self->secrets_mount
+			);
+			$self->{deployment_state}{unseal_keys_from_holders} = 1;
+		} elsif (!$success && ($why // '') eq 'none') {
+			debug("[[ERROR: >>%s", $message);
+			bail(
+				"Cannot proceed with deployment - vault unsealing may be required after ".
+				"deployment and no unseal keys are stored, so the vault's key holders ".
+				"would have to type their shares once BOSH finishes, and this run has ".
+				"no terminal for them to type into.  Run the deploy from a terminal with ".
+				"the key holders on hand, or store the unseal keys at:\n".
+				"[[  >>#C{%s}vault/seal/keys:key[1-N]",
+				$self->secrets_mount
+			);
+		} elsif (!$success) {
 			debug("[[ERROR: >>%s", $message);
 			bail(
 				"Cannot proceed with deployment - vault unsealing will be required after deployment ".

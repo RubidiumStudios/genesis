@@ -1686,8 +1686,9 @@ sub fetch_unseal_keys {
 	Genesis::Log::register_secret($_, 'vault-unseal-key') for @{$self->{unseal_keys}};
 	my $key_count = scalar(@{$self->{unseal_keys}});
 
-	# Check if the keys path exists
-	return (0, "Vault unseal keys not found at #C{$keys_path}")
+	# Check if the keys path exists.  'none' tells a caller that nothing is
+	# stored at all, so the key holders may still type their shares.
+	return (0, "Vault unseal keys not found at #C{$keys_path}", 'none')
 		unless ($key_count);
 
 	return (0, "Insufficient unseal keys found at #C{$keys_path}: Need at least 3, found $key_count")
