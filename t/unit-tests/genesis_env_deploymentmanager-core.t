@@ -660,6 +660,66 @@ subtest 'latest() method' => sub {
 	done_testing;
 };
 
+# A successful terminate is a boundary in the history: what came before it
+# describes resources delete-env has already destroyed.
+subtest 'latest() with since_terminate' => sub {
+	my $dir = tempdir(CLEANUP => 1);
+	my $with_state = sub {
+		my ($d) = @_;
+		my $file = "$dir/".$d->timestamp."-state.json";
+		mkfile_or_fail($file, '{"current_vm_cid":"vm-'.$d->timestamp.'"}');
+		$d->{artifacts} = {format => 'local-file-hash', data => {state => $file}};
+		return $d;
+	};
+
+	subtest 'latest with since_terminate stops at a successful terminate' => sub {
+		# Chronological: deploy, failed deploy, terminate
+		my $deployments = make_deployment_set(3,
+			actions => ['deploy', 'deploy', 'terminate'],
+			results => ['success', 'failed', 'success'],
+		);
+		$with_state->($_) for @$deployments[1,2];
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(artifacts => ['state'], since_terminate => 1), undef,
+			'no state is found across the terminate');
+		is($mgr->latest(action => 'deploy', include_failed => 1, since_terminate => 1), undef,
+			'nor any deploy at all');
+		is($mgr->latest(artifacts => ['state']), $deployments->[1],
+			'without the option the failed deploy before it is still found');
+		done_testing;
+	};
+
+	subtest 'latest with since_terminate sees records newer than the terminate' => sub {
+		# Chronological: deploy, terminate, failed deploy
+		my $deployments = make_deployment_set(3,
+			actions => ['deploy', 'terminate', 'deploy'],
+			results => ['success', 'success', 'failed'],
+		);
+		$with_state->($_) for @$deployments[0,2];
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(action => 'deploy', artifacts => ['state'], since_terminate => 1),
+			$deployments->[0], 'the failed deploy after the terminate is returned');
+		done_testing;
+	};
+
+	subtest 'a failed terminate is not a boundary' => sub {
+		# Chronological: deploy, failed terminate
+		my $deployments = make_deployment_set(2,
+			actions => ['deploy', 'terminate'],
+			results => ['success', 'failed'],
+		);
+		$with_state->($_) for @$deployments;
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest(action => 'deploy', artifacts => ['state'], since_terminate => 1),
+			$deployments->[1], 'the deploy before it is still reachable');
+		is($mgr->latest(artifacts => ['state'], since_terminate => 1),
+			$deployments->[0], 'and the failed terminate is returned when it carries state');
+		done_testing;
+	};
+
+	done_testing;
+};
+
 subtest 'latest_successful() method' => sub {
 
 	subtest 'returns latest successful deploy' => sub {
@@ -719,6 +779,17 @@ subtest 'latest_successful() method' => sub {
 		my $d = $mgr->latest_successful(action => 'terminate');
 		ok(defined $d, 'got a terminate deployment');
 		is($d->action, 'terminate', 'action is terminate');
+		done_testing;
+	};
+
+	subtest 'latest_successful filters by action' => sub {
+		# Chronological: deploy, terminate
+		my $deployments = make_deployment_set(2,
+			actions => ['deploy', 'terminate'],
+		);
+		my $mgr = make_manager(deployments => $deployments);
+		is($mgr->latest_successful(action => 'deploy'), $deployments->[1],
+			'a newer successful terminate is skipped');
 		done_testing;
 	};
 
@@ -785,8 +856,87 @@ subtest 'current_state() method' => sub {
 
 
 # ===========================================================================
+# Section 3f-ii: terminated_without_record()
+# ===========================================================================
+subtest 'terminated_without_record() method' => sub {
+	# An older Genesis removed a terminate's exodus data and then failed to
+	# write its record, so the history still ends in the deploy before it.
+	my $no_exodus = sub { return {} };
+	my $exodus    = sub { return {kit_name => 'cf', version => '2.0'} };
+
+	subtest 'the deploy, when the exodus data is gone and it is the newest success' => sub {
+		my $deployments = make_deployment_set(2, action => 'deploy');
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, $deployments->[0], 'names the newest deploy');
+		done_testing;
+	};
+
+	subtest 'the last successful deploy, past a newer failed one' => sub {
+		my $deployments = make_deployment_set(3,
+			actions => ['deploy', 'deploy', 'deploy'],
+			results => ['success', 'success', 'failed'],
+		);
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, $deployments->[1], 'names the deploy that succeeded');
+		done_testing;
+	};
+
+	subtest 'nothing for an environment never deployed' => sub {
+		my $mgr = make_manager(deployments => [], exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, undef, 'an empty history is not the signature');
+		done_testing;
+	};
+
+	subtest 'nothing when only failed deploys were ever made' => sub {
+		my $deployments = make_deployment_set(2, action => 'deploy', result => 'failed');
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, undef, 'no deploy ever succeeded');
+		done_testing;
+	};
+
+	subtest 'nothing when the last successful record is a terminate' => sub {
+		my $deployments = make_deployment_set(2, actions => ['deploy', 'terminate']);
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, undef, 'the terminate was recorded');
+		done_testing;
+	};
+
+	subtest 'nothing when a failed terminate deleted the deployment' => sub {
+		my $deployments = make_deployment_set(2,
+			actions => ['deploy', 'terminate'],
+			results => ['success', 'failed'],
+		);
+		$deployments->[0]{data}{delete_rc} = 0;
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $no_exodus);
+		is($mgr->terminated_without_record, undef, 'that terminate is on the record');
+		done_testing;
+	};
+
+	subtest 'nothing for a deployed environment with exodus data' => sub {
+		my $deployments = make_deployment_set(2, action => 'deploy');
+		my $mgr = make_manager(deployments => $deployments, exodus_lookup => $exodus);
+		is($mgr->terminated_without_record, undef, 'its exodus data is still there');
+		done_testing;
+	};
+
+	done_testing;
+};
+
+
+# ===========================================================================
 # Section 3g: build() & next_sequence_number()
 # ===========================================================================
+subtest '_base_artifacts() for a terminate' => sub {
+	# A terminate names the files that exist after delete-env itself, since
+	# the deploy cache may be gone by the time its record is built.
+	my $env = make_mock_env();
+	$env->{deployment_cache_path_lookup} = sub { "/tmp/test-$$-cache/$_[1]" };
+	my $mgr = Genesis::Env::DeploymentManager->new($env);
+	is_deeply($mgr->_base_artifacts('terminate'), {},
+		'terminate base artifacts are empty');
+	done_testing;
+};
+
 subtest 'build() method' => sub {
 
 	subtest 'build with result=assumed returns Deployment object' => sub {

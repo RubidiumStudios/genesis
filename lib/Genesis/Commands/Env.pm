@@ -1031,7 +1031,7 @@ sub _derive_deploy_reason {
 	my $env_v = eval { $env->with_vault };
 	return undef unless $env_v;
 
-	my $dep = eval { $env_v->deployments->latest_successful };
+	my $dep = eval { $env_v->deployments->latest_successful(action => 'deploy') };
 	my $last_deployed = $dep ? ($dep->lookup('git.commit') || '') : '';
 
 	# What the deploy stands on, which is the commit its record will name.

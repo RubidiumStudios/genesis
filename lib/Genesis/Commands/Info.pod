@@ -79,7 +79,16 @@ environment.  When C<$timestamp> is provided the function locates the
 historical deployment whose timestamp matches (after stripping separator
 characters); otherwise it uses the most recent successful deployment, falling
 back to a synthesized record from current exodus data if no audit log entry
-exists.
+exists.  The most recent successful record may be a terminate, which is shown
+as a termination, and a record that archived no files says "no artifacts"
+under its archived files.
+
+Before it shows anything, it calls
+C<Genesis::Env::warn_terminated_without_record>, which warns when the
+environment's exodus data is gone but its newest successful record is still
+a deploy, the signature a terminate under an earlier Genesis left when it
+failed to write its record.  The warning names the environment and tells the
+operator to run C<genesis E<lt>envE<gt> terminate>, and info goes on.
 
 When the C<--print-artifact> option is set, retrieves and prints a single
 named artifact from the deployment and returns there.  When

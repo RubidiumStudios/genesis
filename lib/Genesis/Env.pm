@@ -31,6 +31,7 @@ use Digest::SHA qw/sha1_hex sha256_hex/;
 use Digest::file qw/digest_file_hex/;
 use Encode qw/decode_utf8/;
 use File::Basename qw/basename dirname/;
+use IO::Handle ();
 use File::Path qw/rmtree/;
 use IO::Compress::Gzip qw/gzip $GzipError/;
 use IO::Uncompress::Gunzip qw/gunzip $GunzipError/;
@@ -1066,6 +1067,65 @@ sub _remove_repository_manifest_copies {
 # DEPRECATED: use deployments->current_state instead
 sub deployment_state {
 	return $_[0]->deployments->current_state;
+}
+
+# }}}
+# warn_terminated_without_record - warn of a terminate an older Genesis never recorded {{{
+#
+# Such an environment reads as deployed, and a create-env deploy of it starts
+# from the state of a VM that may be gone.  It is a warning and never a
+# refusal: the same signature can also mean a deploy whose exodus write was
+# lost, and only the operator knows which.  The check itself never stops the
+# command it runs in, so a history it cannot read is left to the readers
+# that need it.
+#
+# A repository store writes no record for a terminate, so there the
+# signature is what every terminate over older records leaves, and no
+# command could clear it.  A terminate this Genesis kept because its record
+# could not be written explains the signature too, so the warning names it
+# rather than an earlier Genesis.
+sub warn_terminated_without_record {
+	my ($self) = @_;
+	my ($deploy, $pending) = eval {
+		return () if $self->manifest_store eq 'repository';
+		my $found = $self->deployments->terminated_without_record;
+		return () unless $found;
+		return ($found, $self->_pending_terminate);
+	};
+	if (my $err = $@) {
+		debug("Could not check %s for a terminate left unrecorded: %s", $self->name, _error_text($err));
+		return undef;
+	}
+	return undef unless $deploy;
+
+	my $when = eval { $deploy->completed('%Y/%m/%d %H:%M:%S') } // $deploy->timestamp;
+	if ($pending) {
+		warning(
+			"\nThe exodus data of #C{%s} is gone, but the newest successful record in its ".
+			"deployment history is still the deploy at %s, so Genesis reads it as deployed.  ".
+			"The termination at %s, kept in #C{%s} because its record could not be written, ".
+			"is not recorded yet.\n\n".
+			"Run #C{genesis %s terminate}, or a deploy, to write that record.",
+			$self->name, $when, $pending->{timestamp},
+			humanize_path($self->_pending_terminate_dir), $self->name
+		);
+		return $deploy;
+	}
+	warning(
+		"\nThe exodus data of #C{%s} is gone, but the newest successful record in its ".
+		"deployment history is still the deploy at %s, so Genesis reads it as deployed.  ".
+		"An earlier Genesis left environments like this when it removed a terminate's ".
+		"exodus data and then failed to write the terminate's record.%s\n\n".
+		"If #C{%s} was terminated, run #C{genesis %s terminate} with this Genesis to ".
+		"write the missing record.",
+		$self->name, $when,
+		$self->use_create_env
+			? "  Until that record is written, a deploy hands #C{bosh create-env} the state ".
+			  "file from that deploy, which can name a VM and a disk that no longer exist."
+			: '',
+		$self->name, $self->name
+	);
+	return $deploy;
 }
 
 # }}}
@@ -3961,7 +4021,7 @@ sub dependencies_read {
 # warning says nothing.
 sub deployed_record {
 	my ($self) = @_;
-	my $deployment = $self->with_vault->deployments->latest_successful
+	my $deployment = $self->with_vault->deployments->latest_successful(action => 'deploy')
 		or return undef;
 
 	# The two timestamps are the record's own, read through the deployment's
@@ -4809,6 +4869,7 @@ sub last_deployed_manifest {
 	my $results = undef;
 	my $start = gettimeofday;
 	my @errors;
+	my $terminated = 0;
 	while (1) {
 		if ($self->manifest_store ne 'repository') {
 			my $deploy_date = $self->exodus_lookup('dated');
@@ -4818,7 +4879,16 @@ sub last_deployed_manifest {
 			my $deployment = $self->deployments->latest;
 			info("#G{done}" . pretty_duration(gettimeofday - $start));
 			$start = gettimeofday;
-			if ($deployment && $deployment->action eq 'deploy') {
+			if ($deployment && $deployment->action eq 'terminate') {
+				# The environment was terminated after its last deploy, so
+				# nothing older describes what exists, and the exodus and
+				# repository copies are not consulted.
+				info("  - found the termination of %s; nothing is deployed.", $deployment->timestamp);
+				$terminated = 1;
+				$results = $just_return ? [undef, undef, undef, undef] : {not_found => 1};
+				push(@errors, "No previously deployed manifest found.") unless $opts{fail_on_error};
+				last;
+			} elsif ($deployment && $deployment->action eq 'deploy') {
 				info({pending => 1},
 					"  - found manifest in exodus/deployments - retrieving..."
 				);
@@ -5057,7 +5127,7 @@ sub last_deployed_manifest {
 	}
 
 	# Check if we have to try harder to find a state file
-	if ($self->use_create_env && ref($results) eq 'HASH' && !exists($results->{state})) {
+	if (!$terminated && $self->use_create_env && ref($results) eq 'HASH' && !exists($results->{state})) {
 		# No state file found in the exodus-deployments data, so check
 		# repository for it.
 		my $local_path = $self->path(".genesis/manifests/".$self->name."-state.json");
@@ -5249,7 +5319,13 @@ sub check {
 # deployment_cache_setup - create the deployment cache directory {{{
 sub deployment_cache_setup {
 	my ($self) = @_;
-	my $deploy_cache = $self->top->path('.genesis/deploy-cache/'.$self->name);
+	return $self->_deployment_cache_at($self->top->path('.genesis/deploy-cache/'.$self->name));
+}
+
+# }}}
+# _deployment_cache_at - use a directory as the deployment cache {{{
+sub _deployment_cache_at {
+	my ($self, $deploy_cache) = @_;
 	mkdir_or_fail($deploy_cache) unless -d $deploy_cache;
 
 	$self->{__deployment_cache_path} = $deploy_cache;
@@ -5316,6 +5392,33 @@ sub deployment_cache_path_lookup {
 }
 
 # }}}
+# _terminate_state_source - the record whose state and manifest a create-env terminate hands to delete-env {{{
+#
+# The newest record that archived both, failed ones included, because a
+# failed create-env or a failed delete-env still rewrote the state file.  A
+# failed terminate's state is what is left after it, so it is the input to
+# the next terminate.  The search never reaches past a successful terminate.
+sub _terminate_state_source {
+	my ($self) = @_;
+	return $self->deployments->latest(artifacts => ['state', 'manifest'], since_terminate => 1)
+		// $self->deployments->latest(artifacts => ['manifest'], since_terminate => 1);
+}
+
+# }}}
+# _create_env_state_left - whether a create-env terminate has a state file to hand to delete-env {{{
+#
+# A repository store keeps the state only in the local manifests directory.
+# The other stores keep it in the records since the last terminate, and a
+# local copy is the fallback when no record holds one.
+sub _create_env_state_left {
+	my ($self) = @_;
+	my $local = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
+	return 1 if $local;
+	return 0 if $self->manifest_store eq 'repository';
+	return $self->deployments->latest(artifacts => ['state'], since_terminate => 1) ? 1 : 0;
+}
+
+# }}}
 # deploy - deploy the environment {{{
 sub deploy {
 	my ($self, %opts) = @_;
@@ -5328,6 +5431,28 @@ sub deploy {
 		) unless length($opts{reason}//'') > $min_reason_length;
 	}
 	$opts{reason} //= 'unknown';
+
+	# A terminate whose record was never written kept its outcome, and that
+	# record is written first, so this deploy reads the history as it is and
+	# never hands bosh create-env the state from before that terminate.  A
+	# dry run writes nothing, so it cannot go on without it.
+	if (my $pending = $self->_pending_terminate) {
+		if ($opts{'dry-run'}) {
+			# A kept terminate that a later deploy supersedes is only said to
+			# be out of date, and changes nothing a dry run reads.
+			bail(
+				"Cannot dry-run a deploy of #C{%s} until that termination is recorded; run ".
+				"#C{genesis %s terminate} or a deploy that is not a dry run to record it.",
+				$self->name, $self->name
+			) unless $self->_record_pending_terminate($pending, dryrun => 1) eq 'superseded';
+		} else {
+			$self->_record_pending_terminate($pending);
+		}
+	}
+
+	# A terminate an older Genesis never recorded is warned of, and the deploy
+	# goes on, because only the operator knows whether the deployment is gone.
+	$self->warn_terminated_without_record;
 
 	# TODO: Support the --resume option to resume a deployment
 	$self->deployment_cache_setup;
@@ -5760,8 +5885,12 @@ sub _recovered_create_env_state {
 	# newest one.
 	return {} if $self->manifest_store eq 'repository';
 
+	# A terminate that deleted the deployment destroyed what any older state
+	# describes, so the first deploy after it starts fresh.  A delete-env
+	# that failed partway rewrote the state as it went, as a failed
+	# create-env does, so its state is recovered in the same way.
 	my $deployment = $self->deployments->latest(
-		action => 'deploy', artifacts => ['state']
+		artifacts => ['state'], since_terminate => 1
 	);
 	return {} unless $deployment && !$deployment->succeeded;
 
@@ -5773,11 +5902,12 @@ sub _recovered_create_env_state {
 	my $extracted = $deployment->extract_artifacts_to($recovery_path, @wanted);
 
 	notice(
-		"Recovering the state file from the failed deployment of %s.\n\n".
-		"#C{bosh create-env} updates the state file as it goes, so that file, ".
+		"Recovering the state file from the failed %s of %s.\n\n".
+		"#C{bosh %s} updates the state file as it goes, so that file, ".
 		"and not the one from the last successful deployment, is the accurate ".
 		"record of what is currently deployed.",
-		$deployment->timestamp
+		$deployment->action eq 'terminate' ? ('termination', $deployment->timestamp, 'delete-env')
+		                                   : ('deployment', $deployment->timestamp, 'create-env')
 	);
 
 	return {
@@ -6343,11 +6473,16 @@ sub _stop_exodus_unread {
 		"%s\n\n".
 		"The termination of #C{%s} %s, but its exodus record at #C{%s} was not ".
 		"updated to say so.  $unwritten%s\n\n".
-		"Once the vault can be read, run the terminate again so the record is ".
-		"brought up to date.",
+		"Once the vault can be read, run the terminate again, as #C{%s}, so the ".
+		"record is brought up to date.%s",
 		$why, $self->name, $went_through ? 'went through' : 'did not complete',
 		$self->exodus_base,
-		$went_through ? '  Until it is updated, the record still reads as a deployment that exists.' : ''
+		$went_through ? '  Until it is updated, the record still reads as a deployment that exists.' : '',
+		$self->_terminate_rerun_command,
+		-f $self->_pending_terminate_dir.'/record.json'
+			? sprintf("  It writes the record from what was kept in #C{%s} before it does anything else.",
+				humanize_path($self->_pending_terminate_dir))
+			: ''
 	) if $action eq 'terminate';
 
 	bail({exitcode => UNAVAILABLE},
@@ -6479,6 +6614,7 @@ sub update_deployment_exodus {
 	# for what the vault said of it.
 	my @errors = ();
 	my $failed;
+	my $replaced = 0;
 	info(
 		"[[  - >>%s",
 		$info_msg
@@ -6496,6 +6632,8 @@ sub update_deployment_exodus {
 			# replace keeps them, and what safe says of them, out of the logs.
 			$failed = $@;
 			push @errors, "Failed to set exodus data in vault: ".(Genesis::raised($failed) ? $failed->msg : $failed);
+		} else {
+			$replaced = 1;
 		}
 	} else {
 		debug("$action failed, not updating exodus in vault");
@@ -6535,25 +6673,600 @@ sub update_deployment_exodus {
 	$self->vault->set($self->exodus_base, 'sequence' => $deploy_sequence)
 		if defined $deploy_sequence && !@errors;
 
-	if (@errors) {
+	if (@errors && $action eq 'terminate') {
+		# BOSH has already deleted the deployment by the time we get here,
+		# and until the record exists the history still reads as deployed.
+		# Whether the exodus data went first depends on which write failed,
+		# so the operator is told which.  The terminate kept its outcome
+		# before this write, and the remedy says how the next terminate
+		# writes the record from it.
+		my $exodus_left = !$is_stored ? ''
+			: sprintf("The exodus data at #C{%s} %s.  ", $self->exodus_base, $replaced ? 'was removed' : 'is still present');
+		bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($failed),
+			"The BOSH deployment for #C{%s} has been deleted, but Genesis could ".
+			"not record the termination in Vault:%s\n\n%s%s",
+			$self->{name},
+			join("\n[[  - >>", '', @errors),
+			$exodus_left,
+			$self->_unrecorded_terminate_remedy
+		);
+	} elsif (@errors) {
 		# BOSH has already deployed by the time we get here, so a vault that
 		# has gone away leaves an environment that is running and a record
 		# that does not say so, and the operator needs both facts in one
 		# message.  That is H37, and UNAVAILABLE is what it costs.
 		bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($failed),
-			"#C{%s} %s, but its deployment record was not written:%s\n\n".
+			"#C{%s} deployed, but its deployment record was not written:%s\n\n".
 			"The environment is running.  Restore write access to #C{%s} at ".
 			"the vault #C{%s} and run #C{genesis %s info} to confirm what is ".
-			"recorded, then %s only if the record is still missing.",
+			"recorded, then redeploy only if the record is still missing.",
 			$self->{name},
-			$action eq 'deploy' ? 'deployed' : 'terminated',
 			join("\n[[  - >>", '', @errors),
 			$self->exodus_base, $self->vault->url, $self->{name},
-			$action eq 'deploy' ? 'redeploy' : 'terminate again'
 		);
 	}
 
 	info(" #G{done.}%s", pretty_duration(gettimeofday - $started)) if $notify;
+	return 1;
+}
+
+# }}}
+# _pending_terminate_dir - where a terminate keeps its outcome until its record is written {{{
+sub _pending_terminate_dir {
+	my ($self) = @_;
+	return $self->top->path('.genesis/pending-terminate/'.$self->name);
+}
+
+# }}}
+# _keep_pending_terminate - keep a terminate's outcome until its record is written {{{
+#
+# A terminate's record is written to the vault after the delete, and when
+# that write fails, the work path goes with the process, and with it the
+# files the record was to archive, among them the only account of what a
+# partial delete-env left.  So the outcome, and those files, are kept here
+# first, in a directory only the owner can read, because the manifest, vars,
+# and state hold credentials.  The next terminate or deploy writes the record
+# from them before it does anything else.  A keep that fails is warned of,
+# and the terminate goes on, because the delete has already happened.
+#
+# The directory that holds every environment's journal carries a .gitignore
+# that ignores everything in it, itself included, so no `git add -A`, the
+# one pipeline-commit runs among them, ever stages what is kept.  Each file
+# is written under a temporary name, flushed to disk, and renamed into
+# place, the record last, so a keep that fails partway leaves the files an
+# earlier keep wrote, and the record that names them, as they were.
+sub _keep_pending_terminate {
+	my ($self, $record, $files) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	my $mask = umask(077);
+	my $kept = eval {
+		mkdir_or_fail($dir, 0700);
+		my $ignore = dirname($dir).'/.gitignore';
+		_replace_pending_terminate_file($ignore, sub {
+			_write_pending_terminate_file($_[0],
+				"# What a terminate keeps until its record is written holds credentials.\n*\n")
+		}) unless -f $ignore;
+		my %artifacts;
+		for my $type (sort keys %{$files // {}}) {
+			my $from = $files->{$type};
+			next unless defined($from) && -f $from;
+			my $to = "$dir/".basename($from);
+			_replace_pending_terminate_file($to, sub { copy_or_fail($from, $_[0]) })
+				unless $from eq $to;
+			$artifacts{$type} = basename($to);
+		}
+		my $json = JSON::PP->new->canonical->encode({%$record, artifacts => \%artifacts});
+		_replace_pending_terminate_file("$dir/record.json", sub {
+			_write_pending_terminate_file($_[0], $json)
+		});
+		1;
+	};
+	my $error = $@;
+	umask($mask);
+	warning(
+		"\nGenesis could not keep the outcome of this termination in #C{%s} until its ".
+		"record is written: %s",
+		humanize_path($dir), _error_text($error)
+	) unless $kept;
+	# A keep that fails leaves the one before it, which the remedy then says
+	# is what the record will be written from.
+	$self->{__pending_terminate_keep_failed} = !$kept && -f "$dir/record.json" ? 1 : 0;
+	return $kept ? $dir : undef;
+}
+
+# }}}
+# _replace_pending_terminate_file - put a kept file in place whole, or not at all {{{
+#
+# The writer is handed a temporary name next to the file.  What it wrote is
+# flushed to disk, made the owner's alone, and renamed over the file, so the
+# file is either the old one or the new one, never part of either.  A
+# writer that fails takes its partial file with it.
+sub _replace_pending_terminate_file {
+	my ($path, $writer) = @_;
+	my $new = "$path.new";
+	my $ok = eval {
+		unlink $new if -f $new;
+		$writer->($new);
+		chmod(0600, $new) or die "Could not restrict $new: $!\n";
+		open(my $fh, '<', $new) or die "Could not open $new to flush it: $!\n";
+		$fh->sync or die "Could not flush $new to disk: $!\n";
+		close($fh);
+		rename($new, $path) or die "Could not rename $new into place: $!\n";
+		1;
+	};
+	return 1 if $ok;
+	my $error = $@;
+	unlink $new if -f $new;
+	die $error;
+}
+
+# }}}
+# _write_pending_terminate_file - write content to a kept file, checking every step {{{
+sub _write_pending_terminate_file {
+	my ($path, $content) = @_;
+	open(my $fh, '>', $path) or die "Could not open $path for writing: $!\n";
+	print {$fh} $content or die "Could not write $path: $!\n";
+	close($fh) or die "Could not finish writing $path: $!\n";
+	return 1;
+}
+
+# }}}
+# _pending_terminate - the outcome a terminate kept because its record was not written {{{
+sub _pending_terminate {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	return undef unless -f "$dir/record.json";
+	my $pending = eval { decode_json(slurp("$dir/record.json")) };
+	bail(
+		"The outcome of an earlier termination of #C{%s}, kept in #C{%s} because its ".
+		"record was never written, cannot be read.\n\n".
+		"Look at what is there, record what it describes by hand if it is needed, and ".
+		"then remove the directory to go on.",
+		$self->name, humanize_path($dir)
+	) unless ref($pending) eq 'HASH' && $pending->{timestamp};
+	my $artifacts = $pending->{artifacts} // {};
+	$pending->{artifacts} = {
+		map {($_ => "$dir/$artifacts->{$_}")} grep {-f "$dir/$artifacts->{$_}"} keys %$artifacts
+	};
+	return $pending;
+}
+
+# }}}
+# _clear_pending_terminate - remove a kept terminate outcome once its record is written {{{
+sub _clear_pending_terminate {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	rmtree($dir) if -d $dir;
+	return 1;
+}
+
+# }}}
+# _unrecorded_terminate_remedy - what to do when a terminate's record could not be written {{{
+#
+# With the outcome kept, a plain terminate writes the record before it does
+# anything else, so it neither runs the kit's hooks against a deployment
+# that is gone nor hands bosh the state from before.  Without it, a rerun
+# goes through the whole terminate again, and a kit's terminate hook can
+# refuse a deployment that is gone unless --force is given.
+sub _unrecorded_terminate_remedy {
+	my ($self) = @_;
+	my $dir = $self->_pending_terminate_dir;
+	return sprintf(
+		"Genesis kept the outcome, and the files the record was to archive, in #C{%s}.  ".
+		"Fix the Vault error above, then run #C{%s} again.  It writes the record ".
+		"from what was kept before it does anything else, so it neither runs the ".
+		"kit's hooks again nor hands #C{bosh} the state from before this ".
+		"termination, and it finishes any clean-up this termination left, as its ".
+		"own options ask.  A #C{genesis %s deploy} writes the record first as well.%s",
+		humanize_path($dir), $self->_terminate_rerun_command, $self->name,
+		$self->{__pending_terminate_keep_failed}
+			? "\n\nThe last outcome of this termination could not be kept, so what is there ".
+			  "is the outcome kept from right after the delete.  The record written from it ".
+			  "says only what was known then, so after a delete that went through, it says ".
+			  "that the clean-up may not have run."
+			: ''
+	) if -f "$dir/record.json";
+	return sprintf(
+		"Until the record exists, Genesis treats #C{%s} as deployed.  Fix the Vault ".
+		"error above, then run #C{%s} again.",
+		$self->name, $self->_terminate_rerun_command
+	);
+}
+
+# }}}
+# _terminate_rerun_command - the command that finishes a terminate whose record was not written {{{
+sub _terminate_rerun_command {
+	my ($self) = @_;
+	my $force = !-f $self->_pending_terminate_dir.'/record.json'
+		&& !$self->use_create_env && $self->has_hook('terminate');
+	return sprintf('genesis %s terminate%s', $self->name, $force ? ' --force' : '');
+}
+
+# }}}
+# _pending_terminate_superseded - what on record is newer than a kept terminate {{{
+#
+# The journal lives in one checkout, but the vault and the deployment are
+# shared, so another checkout can deploy the environment after this one kept
+# its terminate.  Any record newer than the kept timestamp says so, and so
+# does exodus data completed after it, which is all a repository store
+# leaves.  Both readers bail on a vault they cannot read, so a failed read
+# never passes for nothing newer.
+sub _pending_terminate_superseded {
+	my ($self, $pending) = @_;
+	my $kept = $pending->{timestamp};
+	$self->deployments->reset;
+	my ($newer) = grep {($_->{timestamp} // '') gt $kept} $self->deployments->all;
+	return sprintf("the %s recorded at %s", $newer->action // 'deployment', $newer->{timestamp})
+		if $newer;
+
+	my $completed = $self->exodus_lookup('completed', undef);
+	if (defined($completed) && !ref($completed) && $completed ne '') {
+		my $at = eval { Time::Piece->strptime($completed, EXODUS_TIME_FORMAT) };
+		my $local = $at ? localtime($at->epoch)->strftime(EXODUS_TIME_FORMAT_SHORT) : undef;
+		return sprintf("the deploy its exodus data says completed at %s", $completed)
+			if defined($local) && $local gt $kept;
+	}
+	return undef;
+}
+
+# }}}
+# _record_pending_terminate - write the record a terminate kept because it could not {{{
+#
+# The record is written as the terminate meant to write it, under the
+# timestamp it chose, so running this again after a write that did go
+# through finds that record and writes no second one.  A terminate that
+# deleted the deployment also has its exodus data cleared and its local
+# state copy removed, as the terminate would have done.  A kept terminate
+# that something newer on record supersedes is discarded instead, and
+# nothing is written, cleared, or removed, because the environment it
+# describes has been deployed again since.  A dry run only says what would
+# be done.  Returns 'superseded', 'deleted', or 'not deleted'.
+sub _record_pending_terminate {
+	my ($self, $pending, %opts) = @_;
+	my $deleted = defined($pending->{delete_rc}) && "$pending->{delete_rc}" eq '0';
+	my $what = $deleted ? 'deleted the deployment' : 'did not delete all of the deployment';
+	my $dir = humanize_path($self->_pending_terminate_dir);
+
+	if (my $newer = $self->_pending_terminate_superseded($pending)) {
+		if ($opts{dryrun}) {
+			dryrun(
+				"\nA termination of #C{%s} at %s %s, but its record was never written, and %s ".
+				"is newer.  A terminate or deploy that is not a dry run discards what was kept ".
+				"in #C{%s}, and records nothing from it.",
+				$self->name, $pending->{timestamp}, $what, $newer, $dir
+			);
+		} else {
+			warning(
+				"\nA termination of #C{%s} at %s %s, but its record was never written, and %s ".
+				"is newer, so the environment has been deployed since.  Genesis discards what ".
+				"was kept in #C{%s}, and records nothing from it, so the deployment as it is now ".
+				"keeps its exodus data and its state.",
+				$self->name, $pending->{timestamp}, $what, $newer, $dir
+			);
+			$self->_clear_pending_terminate;
+		}
+		return 'superseded';
+	}
+
+	if ($opts{dryrun}) {
+		dryrun(
+			"\nA termination of #C{%s} at %s %s, but its record was never written.  A ".
+			"terminate or deploy that is not a dry run writes it, from what was kept in ".
+			"#C{%s}, before it does anything else.",
+			$self->name, $pending->{timestamp}, $what, $dir
+		);
+		return $deleted ? 'deleted' : 'not deleted';
+	}
+
+	$self->notify(
+		"recording the termination at %s, which %s, from what was kept in #C{%s}...",
+		$pending->{timestamp}, $what, $dir
+	);
+	$self->deployments->reset;
+	my $recorded = $self->deployments->at($pending->{timestamp});
+	my %record = (
+		reason    => $pending->{reason} // 'unknown',
+		flags     => $pending->{flags} // '',
+		started   => $pending->{started},
+		timestamp => $pending->{timestamp},
+		artifacts => $pending->{artifacts},
+		delete_rc => $pending->{delete_rc},
+		(defined($pending->{error}) ? (error => $pending->{error}) : ()),
+	);
+	if ($deleted) {
+		if ($self->manifest_store !~ /^(?:exodus|hybrid)$/) {
+			$self->vault->authenticate->clear($self->exodus_base);
+		} elsif ($recorded) {
+			# The record went in, so only the exodus data can be left.
+			$self->vault->authenticate->clear($self->exodus_base);
+		} else {
+			$self->vault->authenticate;
+			$self->update_deployment_exodus(
+				'terminate' => $pending->{result} // Genesis::Env::Deployment::action_post_failed,
+				%record,
+				quiet => 1,
+			);
+		}
+		$self->_remove_local_copies;
+	} elsif (!$recorded) {
+		$self->_create_deployment_audit_log(
+			'terminate' => Genesis::Env::Deployment::action_failed,
+			%record,
+		);
+	}
+	$self->_clear_pending_terminate;
+	$self->deployments->reset;
+	warning("\nThat termination did not finish: %s", $pending->{error})
+		if $deleted && ($pending->{result} // '') ne Genesis::Env::Deployment::action_succeeded && $pending->{error};
+	return $deleted ? 'deleted' : 'not deleted';
+}
+
+# }}}
+# _remove_local_copies - remove a terminated environment's local deployment copies {{{
+#
+# A local state copy is removed whatever the store, because the next deploy
+# would adopt a stray one as the state of what is deployed.  The other local
+# copies are removed unless the store is exodus.
+sub _remove_local_copies {
+	my ($self) = @_;
+	my $local = ".genesis/manifests/".$self->name;
+	unlink $_ for grep {-f $_} map {$self->path($local.$_)} (
+		'-state.yml', '-state.json',
+		$self->manifest_store ne 'exodus' ? ('.yml', '.vars', '-store.yml') : ()
+	);
+	return 1;
+}
+
+# }}}
+# _terminate_clean_up - remove what a terminated deployment leaves behind {{{
+#
+# Lists the environment's BOSH configs, its network claims, and its secrets,
+# and removes them as the terminate's clean-up options ask, or only says what
+# it would remove in a dry run.  Every step lists what exists first, so a
+# clean-up run again after one that was cut short finds only what is left.
+# Progress goes into $state, so a caller that catches a step that dies
+# knows which step it was and which steps finished.
+sub _terminate_clean_up {
+	my ($self, $clean_up, $state, %opts) = @_;
+	$state->{cleaned} //= {};
+	my (@kept_secrets, @removed_secrets) = ();
+	$state->{step} = 'listing the configs, network claims, and secrets to clean up';
+	my $start_cleanup = gettimeofday();
+	$self->notify({pending => 1},
+		"gathering list of associated items for cleanup..."
+	);
+	$self->manifest_provider->{suppress_notification} = 1; # Suppress notifications
+	my @all_secrets = $self->secrets_plan(silent => 1)->secrets;
+	my @generated_secrets = grep {$_->exists} grep {$_->type ne 'userprovided'} @all_secrets;
+	my @user_secrets = grep {$_->exists} grep {$_->type eq 'userprovided'} @all_secrets;
+	push(@{$clean_up->{secrets} ? \@removed_secrets : \@kept_secrets}, @generated_secrets);
+	push(@{$clean_up->{user_secrets} ? \@removed_secrets : \@kept_secrets}, @user_secrets);
+	$self->secrets_plan->verbose(1);
+
+	my $claims = {};
+	my $configs = {};
+	if (! $self->use_create_env) {
+		# TODO: kits may have multiple config files of a given type, so in the
+		#       future, we'll ask the kit for the list of config file names,
+		#       and then iterate over them to get the list of existing configs.
+		my $config_name = sprintf('%s.%s', $self->name, $self->type);
+		for my $config_type (qw{cloud runtime cpi}) {
+			push(@{$configs->{$config_type}}, $config_name)
+				if $self->bosh->has_config($config_type, $config_name);
+		}
+		my $network_claims = $clean_up->{networking}
+			? $self->get_network_claims()
+			: {};
+		if (scalar keys $network_claims->%*) {
+			for my $network (keys $network_claims->%*) {
+				$claims->{$network}{description} = sprintf("\n  #Cu{%s}:", $network);
+				for my $subnet (sort keys $network_claims->{$network}->%*) {
+					my $subnet_info = {
+						'path' => $network_claims->{$network}{$subnet}{path},
+						'range' => $network_claims->{$network}{$subnet}{ips},
+						'description' => sprintf(
+							"%s#i{%s:} #c{%s}", bullet(''), $subnet, $network_claims->{$network}{$subnet}{ips})
+					};
+					push $claims->{$network}{subnets}->@*, $subnet_info;
+				}
+			}
+		}
+	}
+	info(" #G{done}".pretty_duration(gettimeofday() - $start_cleanup));
+
+	# Dry-run output
+	if ($opts{dryrun}) {
+		if (scalar keys $configs->%*) {
+			my $config_descriptions = [];
+			for my $config_type (sort keys $configs->%*) {
+				push(@$config_descriptions, sprintf(
+					"would #r{remove} the following #r{%s config} files:\n%s",
+					$config_type, join("\n", map {bullet("#c{$_}")} $configs->{$config_type}->@*)
+				));
+			}
+			dryrun("\n%s", join("\n", $config_descriptions->@*));
+		} elsif (!$self->use_create_env) {
+			dryrun("\nno config files found to remove.");
+		}
+
+		if (scalar(keys $claims->%*)) {
+			my $claim_descriptions = [];
+			for my $network (sort keys $claims->%*) {
+				my $block = $claims->{$network}{description};
+				$block .= "\n".$_->{description} for $claims->{$network}{subnets}->@*;
+				push(@$claim_descriptions, $block);
+			}
+			dryrun("\nwould #%s{%s} the following network claims:\n%s",
+				$clean_up->{networking} ? ("r",'release') : ('G','keep'),
+				join("\n", $claim_descriptions->@*)
+			);
+		} elsif (!$self->use_create_env) {
+			dryrun("\nno network claims found to release.");
+		}
+
+		# TODO: Add the credhub secrets to the list of secrets to remove if not using create-env
+
+		dryrun(
+			"\nwould #G{keep} the following #G{%s} secrets:\n%s",
+			join(" and ", ($clean_up->{secrets} ? () : 'generated'), ($clean_up->{user_secrets} ? () : 'user-provided')),
+			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @kept_secrets)
+		) if (scalar @kept_secrets);
+
+		dryrun(
+			"\nwould #r{remove} the following #r{%s} secrets:\n%s",
+			join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ())),
+			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @removed_secrets)
+		) if (scalar @removed_secrets);
+
+		return 1;
+	}
+
+	# Actual cleanup
+	if (scalar $configs->%*) {
+		$state->{step} = 'removing its BOSH configs';
+		$self->notify("removing BOSH config files...");
+		for my $config_type (sort keys $configs->%*) {
+			for my $config_name ($configs->{$config_type}->@*) {
+				my $start = gettimeofday();
+				info({pending => 1}, "  - removing %s config file %s...", $config_type, $config_name);
+				my ($out, $rc, $err) = $self->bosh->delete_config($config_type, $config_name);
+				info(
+					'%s%s',
+					$rc ? "#R{failed}": "#G{done.}",
+					$rc ? "\n\n$err" : pretty_duration(gettimeofday() - $start)
+				)
+			}
+		}
+	}
+	$state->{cleaned}{configs} = 1;
+
+	if (scalar $claims->%*) {
+		if ($clean_up->{networking}) {
+			$state->{step} = 'releasing its network claims';
+			$self->notify("releasing network claims...");
+			for my $network (sort keys $claims->%*) {
+				my $start = gettimeofday();
+				info("  releasing claims for the #C{%s} network...", $network);
+				# FIXME: Need to revisit the short-circuiting here... (also let's not reuse the $ok variable in local scope as its confusing)
+				my $ok = 1;
+				for my $subnet ($claims->{$network}{subnets}->@*) {
+					info("%s", $subnet->{description});
+					$ok = $self->bosh->vault->clear($subnet->{path});
+					last unless $ok;
+				}
+				info(
+					'%s%s',
+					$ok ? " #G{done.}" : " #R{failed}",
+					$ok ? pretty_duration(gettimeofday() - $start) : '' # TODO: capture bail message and print it here
+				)
+			}
+		} else {
+			$self->notify("keeping network claims for this environment");
+		}
+	}
+	$state->{cleaned}{claims} = 1;
+
+	# A removal that fails is recorded as the other failures after the
+	# delete are, and its error names the secrets left and the command
+	# that removes them.
+	if (scalar @removed_secrets) {
+		$state->{step} = 'removing its secrets';
+		my $kinds = join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ()));
+		$self->notify("removing #r{%s} secrets...", $kinds);
+		my ($results) = $self->secrets_plan->_remove_secrets(
+			\@removed_secrets,
+			verbose => 1,
+			confirm => 'none',
+			no_header => 1,
+		);
+		if ($results->{error}) {
+			info("#r{error!}");
+			$state->{secrets_left} = 1;
+			# A caller that fails to note this is warned of, so its error is
+			# never taken for the secrets removal's own.
+			if ($opts{on_secrets_failed}) {
+				eval { $opts{on_secrets_failed}->($kinds); 1 } or warning(
+					"\nThe failure to remove the %s secrets could not be noted in the ".
+					"termination log: %s", $kinds, _error_text($@)
+				);
+			}
+		} else {
+			info("#g{done.}");
+		}
+	}
+	$state->{cleaned}{secrets} = 1 unless $state->{secrets_left};
+	return 1;
+}
+
+# }}}
+# _terminate_clean_up_left - the clean-up steps a terminate owed and did not finish {{{
+sub _terminate_clean_up_left {
+	my ($self, $clean_up, $cleaned) = @_;
+	my $secret_kinds = join(" and ", ($clean_up->{secrets} ? 'generated' : ()), ($clean_up->{user_secrets} ? 'user-provided' : ()));
+	my $remove_secrets = join(' ', 'genesis', $self->name, 'remove-secrets',
+		$clean_up->{secrets} && $clean_up->{user_secrets} ? ()
+		: $clean_up->{secrets} ? "'type!=userprovided'"
+		: 'type=userprovided'
+	);
+	my @left = (
+		(!$self->use_create_env && !$cleaned->{configs} ? 'removing its BOSH configs' : ()),
+		(!$self->use_create_env && $clean_up->{networking} && !$cleaned->{claims} ? 'releasing its network claims' : ()),
+		($secret_kinds && !$cleaned->{secrets} ? "removing its $secret_kinds secrets, which #C{$remove_secrets} does" : ()),
+	);
+	return (\@left, $secret_kinds, $remove_secrets);
+}
+
+# }}}
+# _finish_pending_terminate - finish the clean-up a kept terminate was cut short before {{{
+#
+# A kept terminate whose delete went through but which did not succeed was
+# cut short after the delete, so its configs, network claims, or secrets
+# can still be there.  Once its record is written, the clean-up runs as the
+# current terminate's options ask, and a step that fails again stops the
+# command with the steps left and the command that finishes them, rather
+# than reporting a termination that left them undone as a success.
+sub _finish_pending_terminate {
+	my ($self, $pending, $clean_up, %opts) = @_;
+	return 1 if ($pending->{result} // '') eq Genesis::Env::Deployment::action_succeeded;
+	my $dryrun = $opts{dryrun};
+	$self->notify(
+		"finishing the clean-up the termination at %s did not finish...%s",
+		$pending->{timestamp}, $dryrun ? ' #i{(dry-run)}' : ''
+	);
+
+	if ($clean_up->{resources} && !$self->use_create_env) {
+		$self->notify("cleaning up any unused resources...");
+		# Unused resources are the director's, not this environment's, so a
+		# clean-up that fails is shown and the rest goes on, as it does in a
+		# terminate.
+		my $cleaned = eval { $self->bosh->cleanup(%opts, env => $self, all => 1) };
+		my $cleanup_error = $@;
+		error("\nCleaning up unused resources failed: %s", _error_text($cleanup_error))
+			if $cleanup_error;
+	}
+
+	my $state = {cleaned => {}};
+	eval { $self->_terminate_clean_up($clean_up, $state, dryrun => $dryrun); 1 } or do {
+		my $error = $@;
+		die $error if $dryrun;
+		my ($left) = $self->_terminate_clean_up_left($clean_up, $state->{cleaned});
+		bail(
+			Genesis::carried_detail($error),
+			"The BOSH deployment for #C{%s} was deleted and its termination is recorded, ".
+			"but %s failed while finishing its clean-up:\n\n%s%s",
+			$self->name, $state->{step} // 'the clean-up', _error_text($error),
+			@$left ? "\n\nThese clean-up steps did not run:".join('', map {"\n[[  - >>$_"} @$left) : ''
+		);
+	};
+	if ($state->{secrets_left}) {
+		my (undef, $kinds, $remove_secrets) = $self->_terminate_clean_up_left($clean_up, $state->{cleaned});
+		bail(
+			"The BOSH deployment for #C{%s} was deleted and its termination is recorded, ".
+			"but its %s secrets were not removed from the vault; see the error above.\n\n".
+			"Run #C{%s} to finish removing them.",
+			$self->name, $kinds, $remove_secrets
+		);
+	}
 	return 1;
 }
 
@@ -6588,14 +7301,46 @@ sub terminate {
 		) unless length($reason//'') > $min_reason_length;
 	}
 
-	# Set up deployment cache early so it's available for all termination paths
-	$self->deployment_cache_setup;
-
 	# TODO: Do we want to support a full reset where all exodus data and secrets are removed?
 	#my $full_reset = delete($opts{'deployment-history'})//0;
 	#if ($full_reset && !$clean_up{secrets} && !$clean_up{user_secrets}) {
 	#	bail("Cannot perform a full reset and keep any secrets at the same time.");
 	#}
+
+	# An earlier terminate whose record was never written kept its outcome,
+	# and that record is written before anything else, so this one reads the
+	# history as it is.  When the earlier one deleted the deployment, there
+	# is nothing left to do.  When it did not, this one goes on from the
+	# files it left, which are in the record now.
+	# A kept terminate that a later deploy, from this checkout or another,
+	# supersedes describes an environment that is no longer there, so it is
+	# discarded and this terminate stops, because what it was asked to
+	# terminate may not be what is deployed now.
+	if (my $pending = $self->_pending_terminate) {
+		my $replayed = $self->_record_pending_terminate($pending, dryrun => $dryrun);
+		if ($replayed eq 'superseded') {
+			return 0 if $dryrun;
+			bail(
+				"#C{%s} has been deployed since the termination that was kept for it, so ".
+				"that termination was discarded and nothing was terminated.  Run ".
+				"#C{genesis %s terminate} again to terminate it as it is now.",
+				$self->name, $self->name
+			);
+		}
+		# A kept terminate that deleted the deployment but was cut short
+		# leaves its clean-up to this one, as this one's options ask.
+		return $self->_finish_pending_terminate($pending, \%clean_up, %opts)
+			if $replayed eq 'deleted';
+		# One that did not delete it left what this one starts from, which a
+		# dry run cannot read until the record is written, so it would plan
+		# from the history before that terminate.
+		bail(
+			"Cannot dry-run a terminate of #C{%s} until that termination is recorded, ".
+			"because the terminate that follows it starts from what it left.  A ".
+			"#C{genesis %s deploy}, or a terminate that is not a dry run, records it first.",
+			$self->name, $self->name
+		) if $dryrun;
+	}
 
 	my $ok = undef;
 
@@ -6609,21 +7354,43 @@ sub terminate {
 		return 0 unless $force;
 
 	} elsif ($deployment_state eq 'terminated') {
-		my $last_deployment = $self->deployments->latest_successful;
+		# The terminate that settled it, which can be a failed one whose
+		# delete step went through.
+		my $last_deployment = $self->deployments->latest;
 		my ($date, $time) = $last_deployment->completed(EXODUS_TIME_FORMAT) =~ m{^(\d{4}-\d{2}-\d{2}).(\d{2}:\d{2}:\d{2})};
 		# FIXME: Parse with Time::Piece, then present in local time
 
 		my $term_user   = $last_deployment->lookup('user.shell');
 		my $term_reason = $last_deployment->reason;
+
+		# A create-env environment is deleted from its state file, and once
+		# it is terminated there is one only when something since has left
+		# one: a failed create-env, or a local copy.  Without one, a forced
+		# terminate has nothing to hand to delete-env, so it stops here,
+		# before any hook runs against an environment that is gone.
+		my $nothing_left = $force && $self->use_create_env && !$self->_create_env_state_left;
 		warning(
 			"\nEnvironment #C{%s} has already been terminated%s on %s at %s UTC%s\n\n%s",
 			$self->name,
 			$term_user   ? ' by #B{'.$term_user.'}' : '',
 			$date, $time,
 			$term_reason ? " for reason: '#Y{".$term_reason."}'" : '',
-			$force ? 'Forcing termination anyway...' : 'Cowardly refusing to terminate.  Use --force to attempt anyway.'
+			$nothing_left ? "It has no create-env state left for #C{bosh delete-env}, so there is nothing to terminate."
+			: $force      ? 'Forcing termination anyway...'
+			:               'Cowardly refusing to terminate.  Use --force to attempt anyway.'
 		);
 		return 0 unless $force;
+		if ($nothing_left) {
+			return 0 if $dryrun;
+			return $self->_create_deployment_audit_log(
+				'terminate' => Genesis::Env::Deployment::action_failed,
+				%audit_data,
+				artifacts => {},
+				error     => "The environment was already terminated, and no create-env state was left for ".
+				             "`bosh delete-env`, so nothing was deleted.",
+				returns   => 0,
+			);
+		}
 	}
 
 	# All the pronmpting has already been done in the Command phase
@@ -6631,30 +7398,64 @@ sub terminate {
 
 	my $start = gettimeofday();
 
+	# Every attempt is recorded, apart from a dry run, and the record archives
+	# what the terminate leaves behind: its own log, and for a create-env env
+	# whatever of the manifest, vars, state, and store delete-env left.  The
+	# deploy cache is gone by the time the record is built, so those files are
+	# staged in the work path first.
+	my $stage = $self->workpath('terminate');
+	rmtree($stage) if -d $stage;
+	my $staged = {};
+
 	if ($self->has_hook('terminate')) {
 		$self->notify(
 			'running %s termination hooks before deployment is terminated...%s',
 			$self->kit->id,
 			$dryrun ? ' (dry-run)' : '',
 		);
-		$ok = $self->run_hook('terminate', %opts, env => $self, mode => 'before');
-		return unless $ok;
-	} elsif ($self->is_bosh_director) {
+		# A hook that fails raises its error rather than answering false, so
+		# it is caught here to be recorded, and then raised again.
+		$ok = eval { $self->run_hook('terminate', %opts, env => $self, mode => 'before') };
+		my $hook_error = $ok ? undef : $@;
+		unless ($ok) {
+			die $hook_error if $dryrun && $hook_error;
+			return 0 if $dryrun;
+			# Nothing has been deleted, so there is nothing to archive.  A record
+			# that cannot be written is warned of, and the hook's error, which is
+			# what stopped the terminate, is still the one raised.
+			my $recorded = eval { $self->_create_deployment_audit_log(
+				'terminate' => Genesis::Env::Deployment::action_failed,
+				%audit_data,
+				artifacts => {},
+				error     => "The termination hook failed before anything was deleted".(
+					$hook_error ? ": "._error_text($hook_error) : "; see above for details."
+				),
+			); 1 };
+			my $record_error = $recorded ? undef : $@;
+			warning(
+				"\nThe failed termination of #C{%s} could not be recorded: %s",
+				$self->name, _error_text($record_error)
+			) if $record_error && $hook_error;
+			die $hook_error // $record_error if $hook_error || $record_error;
+			return 0;
+		}
+	} elsif ($self->is_bosh_director && !$force) {
+		my @refusal = (
+			"Cowardly refusing to terminate a BOSH director environment without a ".
+			"termination hook.  Please upgrade your kit to a version that supports ".
+			"termination hooks, or use --force to terminate anyway (this will ".
+			"likely leave orphaned resources on your IaaS unless you manually ".
+			"cleaned it up first)."
+		);
+		bail(@refusal) if $dryrun;
 		$self->_create_deployment_audit_log(
 			'terminate' => Genesis::Env::Deployment::action_failed,
-			reason      => $reason,
+			%audit_data,
+			artifacts   => {},
 			error       => "Aborted due to unsupported BOSH director kit (no terminate hook) - no --force specified",
-			started     => $start_time,
-			flags       => $opts{flags} || '',
-			bails_with  => [
-				"Cowardly refusing to terminate a BOSH director environment without a ".
-				"termination hook.  Please upgrade your kit to a version that supports ".
-				"termination hooks, or use --force to terminate anyway (this will ".
-				"likely leave orphaned resources on your IaaS unless you manually ".
-				"cleaned it up first)."
-			]
-		) unless $force;
-
+			bails_with  => [@refusal],
+		);
+	} elsif ($self->is_bosh_director) {
 		warning(
 			"\nTerminating a BOSH director environment without a termination hook.  ".
 			"This will likely leave orphaned resources on your IaaS unless you ".
@@ -6662,14 +7463,56 @@ sub terminate {
 		);
 	}
 
+	# The cache is set up only now, so a terminate that was refused or whose
+	# before-hook failed leaves none behind, and the cache an interrupted
+	# deploy keeps for a rejoin stays as it was.  A dry run deletes nothing,
+	# so it works in a scratch cache under the work path instead.
+	$dryrun ? $self->_deployment_cache_at($self->workpath('dry-run-cache'))
+	        : $self->deployment_cache_setup;
+
 	$self->notify(
 		"terminating %s environment...%s",
 		$self->use_create_env ? 'create-env' : 'deployed',
 		$dryrun ? ' #i{(dry-run)}' : ''
 	);
+
+	# What the record will say is kept outside the work path until it is
+	# written: first as soon as the delete returns, before any copy or
+	# clean-up that could die, and then as it finally is just before the
+	# write.  So a write that fails, or a terminate that stops on its way,
+	# leaves the next terminate or deploy what it needs to write it.  The
+	# record's timestamp is fixed when the delete returns, so every message
+	# can name the record it means.
+	my $keep = sub {
+		my ($result, $error, $files) = @_;
+		return $self->_keep_pending_terminate({
+			(map {($_ => $audit_data{$_})} qw/started flags reason delete_rc timestamp/),
+			result => $result,
+			(defined($error) ? (error => $error) : ()),
+		}, $files);
+	};
+	my $keep_first = sub {
+		my ($files) = @_;
+		return if $dryrun;
+		$audit_data{timestamp} = Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT);
+		my $deleted = defined($audit_data{delete_rc}) && $audit_data{delete_rc} == 0;
+		$keep->(
+			$deleted ? Genesis::Env::Deployment::action_post_failed : Genesis::Env::Deployment::action_failed,
+			$deleted
+				? "The deployment was deleted, but the terminate stopped before it finished, so its clean-up may not have run."
+				: "The delete did not finish, and the terminate stopped before its record was written.",
+			$files
+		);
+	};
+
 	my $results = {};
 	if ($self->use_create_env) {
 		$self->notify("preparing to delete a create-env environment...");
+		# A deploy that was interrupted keeps its cache for a rejoin, and what
+		# it left there is neither what delete-env is handed nor what the
+		# record archives, so the cache starts empty.
+		unlink $_ for $dryrun ? () : values %{$self->deployment_cache_path_lookup('existing')};
+
 		# Gather all the files needed to send to delete-env
 		my $files = {};
 		if ($self->manifest_store eq 'repository') {
@@ -6681,12 +7524,12 @@ sub terminate {
 			# the manifest and vars files from scratch.
 			$self->manifest_provider->unredacted->write_to($self->deployment_cache_path_lookup('manifest'));
 			$self->manifest_provider->unredacted(subset=>'bosh_vars')->write_to($self->deployment_cache_path_lookup('vars'));
-			my $state_path = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
+			my ($state_path) = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
 			bail(
 				"Cannot find state file for previous deployment; cannot proceed with delete-env."
-			) unless -f $state_path;
+			) unless $state_path;
 			copy_or_fail($state_path, $self->deployment_cache_path_lookup('state'));
-			my $store = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-store.$_")} (qw/yml json/);
+			my ($store) = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-store.$_")} (qw/yml json/);
 			copy_or_fail($store, $self->deployment_cache_path_lookup('store'))
 				if $store;
 		} else {
@@ -6700,13 +7543,12 @@ sub terminate {
 			# whole artifact set from it: its manifest is the one whose
 			# releases and CPI created the resources the state now records, and
 			# `bosh delete-env` has to be handed the two together.
-			my $last_deployment = $self->deployments->latest(
-				action => 'deploy', artifacts => ['state', 'manifest']
-			) // $self->deployments->latest(action => 'deploy');
+			my $last_deployment = $self->_terminate_state_source;
 
 			info(
-				"[[  - >>The newest state file comes from the failed deployment of %s; ".
-				"using that deployment's manifest along with it.",
+				"[[  - >>The newest state file comes from the failed %s of %s; ".
+				"using that record's manifest along with it.",
+				$last_deployment->action eq 'terminate' ? 'termination' : 'deployment',
 				$last_deployment->timestamp
 			) if $last_deployment && !$last_deployment->succeeded;
 
@@ -6717,9 +7559,9 @@ sub terminate {
 				);
 
 				# Check if we have local state file
-				my $state_path = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
+				my ($state_path) = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-state.$_")} (qw/json yml/);
 
-				if (-f $state_path) {
+				if ($state_path) {
 					# We found a state file, let's try to regenerate the manifest
 					info("[[  - >>Found local state file; regenerating manifest and vars files.");
 					$self->manifest_provider->unredacted->write_to($self->deployment_cache_path_lookup('manifest'));
@@ -6727,7 +7569,7 @@ sub terminate {
 					copy_or_fail($state_path, $self->deployment_cache_path_lookup('state'));
 
 					# Also copy store file if it exists
-					my $store = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-store.$_")} (qw/yml json/);
+					my ($store) = grep {-f $_} map {$self->path(".genesis/manifests/".$self->name."-store.$_")} (qw/yml json/);
 					copy_or_fail($store, $self->deployment_cache_path_lookup('store'))
 						if $store;
 				} else {
@@ -6762,6 +7604,34 @@ sub terminate {
 				? $self->deployment_cache_path_lookup('store')
 				: undef,
 		);
+		$audit_data{delete_rc} = $rc unless $dryrun;
+		# A partial delete leaves a state file that is the only account of
+		# what still exists, and the next terminate needs it together with
+		# the manifest it was run with.  It is kept straight from the cache
+		# before anything else can fail, and then staged before the cache
+		# goes.
+		$keep_first->({
+			map {($_ => $self->deployment_cache_path_lookup($_))}
+			grep {my $file = $self->deployment_cache_path_lookup($_); -f $file && -s $file}
+			qw/manifest vars state store/
+		});
+		unless ($dryrun) {
+			for my $type (qw/manifest vars state store/) {
+				my $file = $self->deployment_cache_path_lookup($type);
+				next unless -f $file && -s $file;
+				mkdir_or_fail($stage) unless -d $stage;
+				$staged->{$type} = "$stage/".basename($file);
+				copy_or_fail($file, $staged->{$type});
+			}
+			# A store that keeps local copies keeps this one too, as a failed
+			# create-env does, because a repository store has no record to
+			# read the state from, and the copy it would read is otherwise
+			# the state from before this terminate.
+			if ($rc && $self->manifest_store ne 'exodus') {
+				mkdir_or_fail($self->path(".genesis/manifests")) unless -d $self->path(".genesis/manifests");
+				$self->_copy_cached_files_to_repository('state', 'store');
+			}
+		}
 		$self->deployment_cache_cleanup;
 		$ok = ($rc == 0);
 		$results->{delete_env} = {
@@ -6772,14 +7642,26 @@ sub terminate {
 		$self->notify("deleting deployment...");
 		my ($out, $rc) = $self->bosh->delete_deployment(%opts);
 		$ok = ($rc == 0);
+		$audit_data{delete_rc} = $rc unless $dryrun;
+		$keep_first->({});
 		$results->{delete_deployment} = {
 			msg => $out,
 			rc => $rc
 		};
+		# Nothing in the cache is handed to bosh here, so whatever a deploy
+		# left there goes with the deployment.
+		$self->deployment_cache_cleanup unless $dryrun;
 		if ($ok) {
 			if ($clean_up{resources} ) {
 				$self->notify("cleaning up any unused resources...");
-				$ok = $self->bosh->cleanup(%opts, env => $self, all => 1) ? 1 : 2;
+				# The deployment is gone, so a clean-up that dies is one that
+				# failed, and the terminate goes on to record what it did.
+				my $cleaned = eval { $self->bosh->cleanup(%opts, env => $self, all => 1) };
+				if (my $cleanup_error = $@) {
+					die $cleanup_error if $dryrun;
+					error("\nCleaning up unused resources failed: %s", _error_text($cleanup_error));
+				}
+				$ok = $cleaned ? 1 : 2;
 				warning("\n".
 					"The contents above is a summary of the resources currently unused ".
 					"by any deployment. Further resources may become unused once this ".
@@ -6791,244 +7673,212 @@ sub terminate {
 		}
 	}
 
+	# Once the delete has gone through, the deployment is gone whatever a
+	# later step does.  A step that fails from here on, or dies, still
+	# leaves a post-failed record that says the environment is terminated,
+	# cleared exodus data, and no local state copy, and the command then
+	# stops with that step's error.  What failed is kept in $later, and the
+	# clean-up that had not run by then is left as it was.
+	my $deleted = !$dryrun && defined($audit_data{delete_rc}) && $audit_data{delete_rc} == 0;
+	$audit_data{timestamp} //= Time::Piece->new->strftime(EXODUS_TIME_FORMAT_SHORT) unless $dryrun;
+
+	my $read_log = $dryrun ? '' : sprintf(
+		"genesis %s info %s --print-artifact log", $self->name, $audit_data{timestamp}
+	);
+	my ($later, $step);
+
+	# The hook after the delete runs first, and the log is written once the
+	# outcome is known, whether or not the hook failed.  The record archives
+	# the log with whatever was staged, keeping only the files that hold
+	# something.
+	my $artifacts = {};
+	my ($ran) = $dryrun ? () : grep {ref($_) eq 'HASH'} @{$results}{qw/delete_env delete_deployment/};
+	# Kept, so a later step that fails can restate the outcome.
+	my $write_log = $ran ? sub {
+		mkdir_or_fail($stage) unless -d $stage;
+		$staged->{log} = $self->_save_deploy_log(
+			"$stage/".$self->name."-output.log", $ran->{msg}, $ran->{rc}, $_[0]
+		);
+	} : undef;
+
+	my $hook_error;
 	if ($self->has_hook('terminate')) {
+		$step = 'running the termination hook';
 		$self->notify(
 			'running %s termination hooks after deployment terminated...%s',
 			$self->kit->id,
 			$dryrun ? ' (dry-run)' : '',
 		);
 		$opts{results} = $results;
-		my $hook_results = $self->run_hook(
+		my $hook_results = eval { $self->run_hook(
 			'terminate', %opts, env => $self, mode => $ok ? 'after' : 'failed'
-		);
+		) };
+		$hook_error = $@ unless defined($hook_results);
+		die $hook_error if $hook_error && $dryrun;
 		# FIXME: The results of the hook should be analyzed instead of just assuming its a boolean.
 		$results->{hook} = $hook_results;
-		$ok = 0 unless (ref($hook_results) eq 'HASH' ? $hook_results->{success} : $hook_results);
-	}
-
-	return $self->_create_deployment_audit_log(
-		'terminate' => Genesis::Env::Deployment::action_failed,
-		%audit_data,
-		error => sub {
-			my ($env, $results) = @_;
-			my $error_message = "Deployment failed with the following issues:\n";
-
-
-			if ($results->{delete_env} && ref($results->{delete_env}) eq 'HASH' && !$results->{delete_env}{rc}) {
-				$error_message .= sprintf(
-					"  - Error during `bosh delete-env`: %s\n",
-					$results->{delete_env}{msg}
-				);
-			}
-
-			if ($results->{delete_deployment} && ref($results->{delete_deployment}) eq 'HASH' && !defined($results->{delete_deployment_rc})) {
-				$error_message .= sprintf(
-					"  - Error during `bosh delete-deployment`: %s\n",
-					$results->{delete_deployment}
-				);
-			}
-
-			if ($results->{hook} && ref($results->{hook}) eq 'HASH') {
-				$error_message .= sprintf(
-					"  - Termination hook failed: %s\n",
-					$results->{hook}{error} // 'See above for details'
-				) unless $results->{hook}{success};
-			} elsif (defined($results->{hook}) && !$results->{hook}) {
-				$error_message .= "  - Termination hook failed: See above for details\n";
-			}
-			return $error_message;
-		}->($self,$results)
-	) unless $ok;
-
-	# Determine existing claims, configs and secrets
-	my $start_cleanup = gettimeofday();
-	$self->notify({pending => 1},
-		"gathering list of associated items for cleanup..."
-	);
-	my (@kept_secrets, @removed_secrets) = ();
-	$self->manifest_provider->{suppress_notification} = 1; # Suppress notifications
-	my @all_secrets = $self->secrets_plan(silent => 1)->secrets;
-	my @generated_secrets = grep {$_->exists} grep {$_->type ne 'userprovided'} @all_secrets;
-	my @user_secrets = grep {$_->exists} grep {$_->type eq 'userprovided'} @all_secrets;
-	push(@{$clean_up{secrets} ? \@removed_secrets : \@kept_secrets}, @generated_secrets);
-	push(@{$clean_up{user_secrets} ? \@removed_secrets : \@kept_secrets}, @user_secrets);
-	$self->secrets_plan->verbose(1);
-
-	my $claims = {};
-	my $configs = {};
-	if (! $self->use_create_env) {
-		# TODO: kits may have multiple config files of a given type, so in the
-		#       future, we'll ask the kit for the list of config file names,
-		#       and then iterate over them to get the list of existing configs.
-		my $config_name = sprintf('%s.%s', $self->name, $self->type);
-		for my $config_type (qw{cloud runtime cpi}) {
-			push(@{$configs->{$config_type}}, $config_name)
-				if $self->bosh->has_config($config_type, $config_name);
-		}
-		my $network_claims = $clean_up{networking}
-			? $self->get_network_claims()
-			: {};
-		if (scalar keys $network_claims->%*) {
-			for my $network (keys $network_claims->%*) {
-				$claims->{$network}{description} = sprintf("\n  #Cu{%s}:", $network);
-				for my $subnet (sort keys $network_claims->{$network}->%*) {
-					my $subnet_info = {
-						'path' => $network_claims->{$network}{$subnet}{path},
-						'range' => $network_claims->{$network}{$subnet}{ips},
-						'description' => sprintf(
-							"%s#i{%s:} #c{%s}", bullet(''), $subnet, $network_claims->{$network}{$subnet}{ips})
-					};
-					push $claims->{$network}{subnets}->@*, $subnet_info;
-				}
-			}
+		if ($hook_error || !(ref($hook_results) eq 'HASH' ? $hook_results->{success} : $hook_results)) {
+			$later = {step => $step, error => $hook_error} if $deleted;
+			$ok = 0 unless $deleted;
 		}
 	}
-	info(" #G{done}".pretty_duration(gettimeofday() - $start_cleanup));
 
-	# Dry-run output
-	if ($dryrun) {
-		if (scalar keys $configs->%*) {
-			my $config_descriptions = [];
-			for my $config_type (sort keys $configs->%*) {
-				push(@$config_descriptions, sprintf(
-					"would #r{remove} the following #r{%s config} files:\n%s",
-					$config_type, join("\n", map {bullet("#c{$_}")} $configs->{$config_type}->@*)
-				));
-			}
-			dryrun("\n%s", join("\n", $config_descriptions->@*));
-		} elsif (!$self->use_create_env) {
-			dryrun("\nno config files found to remove.");
-		}
+	my $log_error;
+	if ($write_log) {
+		eval { $write_log->(
+			$later     ? "Termination succeeded, but $later->{step} failed."
+			: !$ok     ? 'Termination failed.'
+			: $ok == 2 ? 'Termination succeeded, but cleaning up unused resources failed.'
+			:            'Termination succeeded.'
+		); 1 } or do {
+			$log_error = $@;
+			$later //= {step => 'writing the termination log', error => $log_error} if $deleted;
+		};
+	}
+	$artifacts = {map {($_ => $staged->{$_})} grep {-s $staged->{$_}} keys %$staged}
+		unless $dryrun;
 
-		if (scalar(keys $claims->%*)) {
-			my $claim_descriptions = [];
-			for my $network (sort keys $claims->%*) {
-				my $block = $claims->{$network}{description};
-				$block .= "\n".$_->{description} for $claims->{$network}{subnets}->@*;
-				push(@$claim_descriptions, $block);
-			}
-			dryrun("\nwould #%s{%s} the following network claims:\n%s",
-				$clean_up{networking} ? ("r",'release') : ('G','keep'),
-				join("\n", $claim_descriptions->@*)
+	return 0 if !$ok && $dryrun;
+	unless ($ok) {
+		# Nothing was deleted, or not all of it, so the record is a failed one,
+		# and it archives what delete-env left for the next terminate.
+		my $error_message = "Termination failed with the following issues:\n";
+		for my $delete_step (qw/delete_env delete_deployment/) {
+			my $ran = $results->{$delete_step};
+			next unless ref($ran) eq 'HASH' && defined($ran->{rc}) && $ran->{rc};
+			$error_message .= sprintf(
+				"  - `bosh %s` exited %s\n", $delete_step =~ s/_/-/r, $ran->{rc}
 			);
-		} elsif (!$self->use_create_env) {
-			dryrun("\nno network claims found to release.");
 		}
+		if ($hook_error) {
+			$error_message .= sprintf("  - The termination hook failed: %s\n", _error_text($hook_error));
+		} elsif ($results->{hook} && ref($results->{hook}) eq 'HASH') {
+			$error_message .= sprintf(
+				"  - Termination hook failed: %s\n",
+				$results->{hook}{error} // 'See above for details'
+			) unless $results->{hook}{success};
+		} elsif (defined($results->{hook}) && !$results->{hook}) {
+			$error_message .= "  - Termination hook failed: See above for details\n";
+		}
+		$error_message .= sprintf(
+			"\nThe output of the delete is archived as this record's log artifact; read it with `%s`.\n",
+			$read_log
+		) if $artifacts->{log};
+		$error_message .= sprintf(
+			"\nThe output of the delete could not be archived: %s\n", _error_text($log_error)
+		) if $log_error;
 
-		# TODO: Add the credhub secrets to the list of secrets to remove if not using create-env
-
-		dryrun(
-			"\nwould #G{keep} the following #G{%s} secrets:\n%s",
-			join(" and ", ($clean_up{secrets} ? () : 'generated'), ($clean_up{user_secrets} ? () : 'user-provided')),
-			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @kept_secrets)
-		) if (scalar @kept_secrets);
-
-		dryrun(
-			"\nwould #r{remove} the following #r{%s} secrets:\n%s",
-			join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ())),
-			join("\n", map {csprintf('  #@{*} #c{%s}#c{%s}',$self->secrets_store->base,$_->path)} sort {$a->path cmp $b->path} @removed_secrets)
-		) if (scalar @removed_secrets);
-
-		return 1;
+		$keep->(Genesis::Env::Deployment::action_failed, $error_message, $artifacts);
+		eval { $self->_create_deployment_audit_log(
+			'terminate' => Genesis::Env::Deployment::action_failed,
+			%audit_data,
+			artifacts => $artifacts,
+			error     => $error_message,
+		); 1 } or do {
+			my $record_failure = $@;
+			error("\n%s", $error_message =~ s/\s+\z//r);
+			bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($record_failure),
+				"The termination of #C{%s} failed, and Genesis could not record the failed ".
+				"attempt either: %s\n\n%s",
+				$self->name, _error_text($record_failure), $self->_unrecorded_terminate_remedy
+			);
+		};
+		$self->_clear_pending_terminate;
+		error("\n%s", $error_message =~ s/\s+\z//r);
+		die $hook_error if $hook_error;
+		return 0;
 	}
 
-	# Actual cleanup
-	if (scalar $configs->%*) {
-		$self->notify("removing BOSH config files...");
-		for my $config_type (sort keys $configs->%*) {
-			for my $config_name ($configs->{$config_type}->@*) {
-				my $start = gettimeofday();
-				info({pending => 1}, "  - removing %s config file %s...", $config_type, $config_name);
-				my ($out, $rc, $err) = $self->bosh->delete_config($config_type, $config_name);
-				info(
-					'%s%s',
-					$rc ? "#R{failed}": "#G{done.}",
-					$rc ? "\n\n$err" : pretty_duration(gettimeofday() - $start)
-				)
-			}
-		}
-	}
+	# The configs, network claims, and secrets are cleaned up, or only
+	# listed in a dry run, as the clean-up options ask.
+	my $state = {cleaned => {}};
+	my $on_secrets_failed = sub {
+		$write_log->("Termination succeeded, but removing its $_[0] secrets failed.") if $write_log;
+	};
 
-	if (scalar $claims->%*) {
-		if ($clean_up{networking}) {
-			$self->notify("releasing network claims...");
-			for my $network (sort keys $claims->%*) {
-				my $start = gettimeofday();
-				info("  releasing claims for the #C{%s} network...", $network);
-				# FIXME: Need to revisit the short-circuiting here... (also let's not reuse the $ok variable in local scope as its confusing)
-				my $ok = 1;
-				for my $subnet ($claims->{$network}{subnets}->@*) {
-					info("%s", $subnet->{description});
-					$ok = $self->bosh->vault->clear($subnet->{path});
-					last unless $ok;
-				}
-				info(
-					'%s%s',
-					$ok ? " #G{done.}" : " #R{failed}",
-					$ok ? pretty_duration(gettimeofday() - $start) : '' # TODO: capture bail message and print it here
-				)
-			}
-		} else {
-			$self->notify("keeping network claims for this environment");
-		}
+	return $self->_terminate_clean_up(\%clean_up, $state, dryrun => 1) if $dryrun;
+	unless ($later) {
+		eval { $self->_terminate_clean_up(\%clean_up, $state, on_secrets_failed => $on_secrets_failed); 1 } or do {
+			$later = {step => $state->{step}, error => $@};
+			eval { $write_log->("Termination succeeded, but $state->{step} failed.") } if $write_log;
+		};
 	}
+	my $secrets_left = $state->{secrets_left};
 
-	if (scalar @removed_secrets) {
-		$self->notify(
-			"removing #r{%s} secrets...",
-			join(" and ", ($clean_up{secrets} ? 'generated' : ()), ($clean_up{user_secrets} ? 'user-provided' : ())),
-		);
-		my ($results, $msg) = $self->secrets_plan->_remove_secrets(
-			\@removed_secrets,
-			verbose => 1,
-			confirm => 'none',
-			no_header => 1,
-		);
-		if ($results->{error}) {
-			info("#r{error!}");
-			error("Failed to remove secrets: %s", $msg);
-			return 0;
-		} else {
-			info("#g{done.}");
-		}
-	}
+	# What the clean-up left, and the commands that finish it.
+	my ($left, $secret_kinds, $remove_secrets) = $self->_terminate_clean_up_left(\%clean_up, $state->{cleaned});
+	my @left = @$left;
+	my $record_error = $later ? sprintf(
+		"The deployment was deleted, but %s failed afterwards: %s%s",
+		$later->{step},
+		$later->{error} ? _error_text($later->{error}) : 'see the output of the termination for details',
+		@left ? sprintf("  These clean-up steps did not run: %s.", decolorize(join('; ', @left))) : ''
+	) : $secrets_left ? sprintf(
+		"The deployment was deleted, but its %s secrets were not all removed; ".
+		"run `%s` to finish removing them.",
+		$secret_kinds, $remove_secrets
+	) : undef;
 
 	# Update deployment archive with new exodus data indicating the deployment has been terminated
 	#if ($full_reset) {
 	#	$self->vault->authenticate->clear($self->exodus_base, 1);
 	#} els ...
-	if ($self->manifest_store =~ /^(?:exodus|hybrid)$/) {
+	my $result = $record_error ? Genesis::Env::Deployment::action_post_failed : [
+		Genesis::Env::Deployment::action_failed,
+		Genesis::Env::Deployment::action_succeeded,
+		Genesis::Env::Deployment::action_post_failed,
+	]->[$ok//0];
+	$keep->($result, $record_error, $artifacts);
+	my $recorded = $self->manifest_store =~ /^(?:exodus|hybrid)$/;
+	if ($recorded) {
 		# If the manifest_store uses exodus, then we need to update the exodus
 		# deployment audit data to indicate the deployment has been terminated
 		# Set exodus data to indicate the deployment has been terminated
 		$self->vault->authenticate;
-		my $result = [
-			Genesis::Env::Deployment::action_failed,
-			Genesis::Env::Deployment::action_succeeded,
-			Genesis::Env::Deployment::action_post_failed,
-		]->[$ok//0];
 		$self->update_deployment_exodus(
 			'terminate' => $result,
-			reason  => $reason,
-			flags   => $term_flags,
-			started => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
-			quiet   => 1,
+			reason    => $reason,
+			flags     => $term_flags,
+			started   => Time::Piece->new(int($start))->strftime(EXODUS_TIME_FORMAT),
+			timestamp => $audit_data{timestamp},
+			artifacts => $artifacts,
+			delete_rc => $audit_data{delete_rc},
+			quiet     => 1,
+			($record_error ? (error => $record_error) : ()),
 		);
 	} else {
-		# No exodus deployment audit data to update, so just remove the base exodus data
-		$self->vault->authenticate->clear($self->exodus_base);
+		# No exodus deployment audit data to update, so just remove the base
+		# exodus data, which is this store's record that the deployment is gone.
+		eval { $self->vault->authenticate->clear($self->exodus_base); 1 } or do {
+			my $clear_failure = $@;
+			bail({exitcode => UNAVAILABLE}, Genesis::carried_detail($clear_failure),
+				"The BOSH deployment for #C{%s} has been deleted, but Genesis could not ".
+				"clear its exodus data: %s\n\n%s",
+				$self->name, _error_text($clear_failure), $self->_unrecorded_terminate_remedy
+			);
+		};
 	}
 
-	if ($self->manifest_store ne 'exodus') {
-		# Remove any lingering manifest files from the repo
-		unlink $_ for grep {-f $_} (
-			$self->path(".genesis/manifests/".$self->name.".yml"),
-			$self->path(".genesis/manifests/".$self->name.".vars"),
-			$self->path(".genesis/manifests/".$self->name."-state.yml"),
-			$self->path(".genesis/manifests/".$self->name."-state.json"),
-			$self->path(".genesis/manifests/".$self->name."-store.yml")
-		);
-	}
+	$self->_remove_local_copies;
+	$self->_clear_pending_terminate;
+
+	my $where = ($recorded && $artifacts->{log})
+		? "\n\nThe termination is recorded, with its log; read the log with #C{$read_log}."
+		: '';
+	bail(
+		Genesis::carried_detail($later->{error}),
+		"The BOSH deployment for #C{%s} was deleted, but %s failed afterwards:\n\n%s%s%s",
+		$self->name, $later->{step},
+		$later->{error} ? _error_text($later->{error}) : 'See the output above for details.',
+		@left ? "\n\nThese clean-up steps did not run:".join('', map {"\n[[  - >>$_"} @left) : '',
+		$where
+	) if $later;
+	bail(
+		"The BOSH deployment for #C{%s} was deleted, but its %s secrets were not ".
+		"removed from the vault; see the error above.\n\n".
+		"Run #C{%s} to finish removing them.%s",
+		$self->name, $secret_kinds, $remove_secrets, $where
+	) if $secrets_left;
 	return 1;
 }
 
@@ -8740,7 +9590,7 @@ sub _create_deployment_audit_log {
 	}
 
 	$self->deployments->reset;
-	return $returns
+	return defined($returns)
 		? (ref($returns) eq 'CODE' ? $returns->($self) : $returns)
 		: 1;
 }
@@ -9022,6 +9872,18 @@ sub _deploy_log_content {
 	push @log, '', sprintf("bosh exit code: %s", defined($rc) && $rc =~ /^\d+$/ ? $rc : 'unknown');
 	push @log, sprintf("Outcome: %s", $outcome // 'unknown');
 	return join("\n", @log)."\n";
+}
+
+# }}}
+# _error_text - the plain text of a caught error, for a record or a message {{{
+sub _error_text {
+	my ($error) = @_;
+	return '' unless defined($error);
+	return decolorize($error->msg) =~ s/^\s+|\s+\z//gr if Genesis::raised($error);
+	# A plain die says where it happened, and may carry a stack trace, which
+	# belong in the trace log and not in a record.
+	my ($text) = "$error" =~ /^\s*(.*?)\s*$/m;
+	return $text =~ s/ at \S+ line \d+\.?$//r;
 }
 
 # }}}

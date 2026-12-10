@@ -53,6 +53,7 @@ sub make_record {
 			user => {shell => '/bin/bash'},
 			kit => {id => 'test/1.0', name => 'test', version => '1.0', is_dev => 0, features => []},
 			manifest => {type => 'bosh', sha2 => 'abc123'},
+			%{$opts{data} // {}},
 		},
 		artifacts => (keys %artifacts)
 			? {format => 'local-file-hash', data => \%artifacts}
@@ -196,6 +197,214 @@ subtest '_recovered_create_env_state extracts the state of a failed attempt' => 
 	is(slurp($solo->{state}), '{"current_vm_cid":"vm-solo"}', 'the state still comes back');
 	is($solo->{store}, undef, 'and no store is invented for it');
 	is($solo->{timestamp}, '20260101140000', 'from the attempt that wrote it');
+};
+
+# ===========================================================================
+# A successful terminate destroyed the VM and disk every earlier state file
+# names, so nothing from before it may feed the next create-env.
+subtest '_recovered_create_env_state stops at a successful terminate' => sub {
+	plan tests => 4;
+
+	my $deployed = make_record(
+		timestamp => '20260201120000',
+		artifacts => {state => '{"current_vm_cid":"vm-deployed"}', manifest => "---\nname: deployed\n"},
+	);
+	my $failed = make_record(
+		timestamp => '20260201130000', result => 'failed',
+		artifacts => {state => '{"current_vm_cid":"vm-failed"}', manifest => "---\nname: failed\n"},
+	);
+	my $terminated = make_record(
+		timestamp => '20260201140000', action => 'terminate',
+	);
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-terminated"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+
+	no warnings qw/redefine once/;
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::deployments = sub {make_manager($terminated, $failed, $deployed)};
+	is_deeply($env->_recovered_create_env_state(), {},
+		'no state is recovered across a successful terminate');
+
+	my $retry = make_record(
+		timestamp => '20260201150000', result => 'failed',
+		artifacts => {state => '{"current_vm_cid":"vm-retry"}', manifest => "---\nname: retry\n"},
+	);
+	local *Genesis::Env::deployments = sub {make_manager($retry, $terminated, $failed, $deployed)};
+	my $recovered = $env->_recovered_create_env_state();
+	is(slurp($recovered->{state}), '{"current_vm_cid":"vm-retry"}',
+		'a failed redeploy after terminate is recovered on the next retry');
+	is($recovered->{timestamp}, '20260201150000', 'from the retry that wrote it');
+
+	# A failed terminate leaves the env partly deployed, so it is no boundary.
+	my $term_failed = make_record(
+		timestamp => '20260201140000', action => 'terminate', result => 'failed',
+	);
+	local *Genesis::Env::deployments = sub {make_manager($term_failed, $failed, $deployed)};
+	is(slurp($env->_recovered_create_env_state()->{state}), '{"current_vm_cid":"vm-failed"}',
+		'a failed terminate does not hide the failed deploy before it');
+};
+
+# ===========================================================================
+subtest '_terminate_state_source picks what delete-env is handed' => sub {
+	plan tests => 5;
+
+	my $deployed = make_record(
+		timestamp => '20260301120000',
+		artifacts => {state => '{"current_vm_cid":"vm-deployed"}', manifest => "---\nname: deployed\n"},
+	);
+	my $env = bless {name => 'test-env'}, 'Genesis::Env';
+
+	no warnings qw/redefine once/;
+	local *Genesis::Env::deployments = sub {make_manager($deployed)};
+	is($env->_terminate_state_source, $deployed, 'the last deploy, when nothing came after it');
+
+	my $term_failed = make_record(
+		timestamp => '20260301130000', action => 'terminate', result => 'failed',
+		artifacts => {state => '{"disks":["disk-1"]}', manifest => "---\nname: deployed\n"},
+	);
+	local *Genesis::Env::deployments = sub {make_manager($term_failed, $deployed)};
+	is($env->_terminate_state_source, $term_failed,
+		"the terminate source uses a failed terminate's partial state");
+
+	my $terminated = make_record(
+		timestamp => '20260301140000', action => 'terminate',
+	);
+	local *Genesis::Env::deployments = sub {make_manager($terminated, $term_failed, $deployed)};
+	is($env->_terminate_state_source, undef,
+		'the terminate source never reaches past a successful terminate');
+
+	# A record with a manifest and no state is the fallback, as a successful
+	# deploy that archived no state file always was.
+	my $stateless = make_record(
+		timestamp => '20260301150000',
+		artifacts => {manifest => "---\nname: stateless\n"},
+	);
+	local *Genesis::Env::deployments = sub {make_manager($stateless, $terminated, $deployed)};
+	is($env->_terminate_state_source, $stateless, 'a manifest-only record since the terminate is the fallback');
+
+	local *Genesis::Env::deployments = sub {make_manager()};
+	is($env->_terminate_state_source, undef, 'no history means no source');
+};
+
+# ===========================================================================
+# A terminate whose delete step exited 0 removed the deployment even when a
+# later step failed and the record says so, so it ends the history that
+# state lookups may read, and the environment reads as terminated.
+subtest 'a failed terminate whose delete went through is a boundary' => sub {
+	plan tests => 9;
+
+	my $deployed = make_record(
+		timestamp => '20260501120000',
+		artifacts => {state => '{"current_vm_cid":"vm-gone"}', manifest => "---\nname: d\n"},
+	);
+	my $deleted = make_record(
+		timestamp => '20260501130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 0},
+		artifacts => {manifest => "---\nname: d\n", vars => "x: 1\n"},
+	);
+	my $not_deleted = make_record(
+		timestamp => '20260501130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 1},
+		artifacts => {state => '{"disks":["disk-left"]}', manifest => "---\nname: d\n"},
+	);
+
+	ok($deleted->deleted_deployment, 'a terminate whose delete exited 0 deleted the deployment');
+	ok(!$not_deleted->deleted_deployment, 'one whose delete failed did not');
+	ok(!$deployed->deleted_deployment, 'and a deploy never does');
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-boundary"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+	no warnings qw/redefine once/;
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::deployments = sub {make_manager($deleted, $deployed)};
+
+	is($env->_terminate_state_source, undef,
+		'the next terminate is handed no state from before the delete');
+	is_deeply($env->_recovered_create_env_state, {},
+		'and the next deploy recovers none');
+
+	my $mgr = make_manager($deleted, $deployed);
+	is($mgr->latest->timestamp, '20260501130000',
+		'latest() is the terminate, so last_deployed_manifest finds nothing deployed');
+	is($mgr->current_state, 'terminated', 'the environment reads as terminated');
+
+	is(make_manager($not_deleted, $deployed)->current_state, 'deployed',
+		'a failed delete leaves it reading as deployed');
+	is(make_manager($not_deleted, $deployed)->latest->timestamp, '20260501120000',
+		'and latest() passes over it to the deploy');
+};
+
+# ===========================================================================
+# A delete-env that failed partway rewrote the state file, so the next
+# deploy builds on that state rather than on the one from before it.
+subtest "_recovered_create_env_state recovers a failed terminate's state" => sub {
+	plan tests => 3;
+
+	my $deployed = make_record(
+		timestamp => '20260601120000',
+		artifacts => {state => '{"current_vm_cid":"vm-deployed"}', manifest => "---\nname: d\n"},
+	);
+	my $partial = make_record(
+		timestamp => '20260601130000', action => 'terminate', result => 'failed',
+		data => {delete_rc => 1},
+		artifacts => {state => '{"disks":["disk-left"]}', store => "store: s\n", manifest => "---\nname: d\n"},
+	);
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-partial"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+	no warnings qw/redefine once/;
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::deployments = sub {make_manager($partial, $deployed)};
+
+	my $recovered = $env->_recovered_create_env_state;
+	is(slurp($recovered->{state}), '{"disks":["disk-left"]}',
+		'the state the failed delete-env left is recovered');
+	is(slurp($recovered->{store}), "store: s\n", 'with its store');
+	is($recovered->{timestamp}, '20260601130000', 'from the terminate that wrote it');
+};
+
+# ===========================================================================
+subtest 'last_deployed_manifest after a successful terminate' => sub {
+	plan tests => 3;
+
+	require IO::Compress::Gzip;
+	require MIME::Base64;
+	my $gz;
+	IO::Compress::Gzip::gzip(\"---\nname: test-env\n" => \$gz);
+	my %exodus = (
+		manifest      => MIME::Base64::encode_base64($gz, ''),
+		manifest_type => 'entombed',
+		manifest_sha1 => 'abc',
+		dated         => '2026-04-01 12:00:00',
+	);
+
+	my $repo = "$workdir/repo-terminated";
+	mkdir_or_fail($_) for $repo, "$repo/.genesis", "$repo/.genesis/manifests";
+	mkfile_or_fail("$repo/.genesis/manifests/test-env-state.json", '{"current_vm_cid":"vm-gone"}');
+	mkfile_or_fail("$repo/.genesis/manifests/test-env.yml", "---\nname: test-env\n");
+
+	my $deployed = make_record(
+		timestamp => '20260401120000',
+		artifacts => {state => '{"current_vm_cid":"vm-gone"}', manifest => "---\nname: test-env\n"},
+	);
+	my $terminated = make_record(timestamp => '20260401130000', action => 'terminate');
+
+	my $env = bless {name => 'test-env', __tmp => "$workdir/env-ldm"}, 'Genesis::Env';
+	mkdir_or_fail($env->{__tmp});
+
+	no warnings qw/redefine once/;
+	local *Genesis::Env::notify         = sub {};
+	local *Genesis::Env::manifest_store = sub {'hybrid'};
+	local *Genesis::Env::use_create_env = sub {1};
+	local *Genesis::Env::path           = sub {"$repo/$_[1]"};
+	local *Genesis::Env::exodus_lookup  = sub {$exodus{$_[1]}};
+	local *Genesis::Env::deployments    = sub {make_manager($terminated, $deployed)};
+
+	my $results = $env->last_deployed_manifest(files => 1, contents => 0);
+	ok($results->{not_found}, 'last_deployed_manifest is not found after a terminate');
+	ok(!exists $results->{manifest}, 'even with an exodus manifest key and a local manifest present');
+	ok(!exists $results->{state}, 'and the local state file is not adopted');
 };
 
 # ===========================================================================

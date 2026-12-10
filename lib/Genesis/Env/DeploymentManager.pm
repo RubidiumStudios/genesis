@@ -126,9 +126,16 @@ sub latest {
 	return undef unless $deployments && @$deployments;
 
 	for my $deployment ($deployments->@*) {
+		# A terminate that deleted the deployment destroyed what every older
+		# record describes, even where a later step failed; one whose delete
+		# failed may have left the environment partly deployed.
+		last if $options{since_terminate} && $deployment->deleted_deployment;
 		next if $options{action} && $deployment->lookup('action') ne $options{action};
 		next if $options{result} && $deployment->lookup('result') ne $options{result};
-		next if !$include_failed && $deployment->lookup('result') eq $deployment->action_failed;
+		# Nor is such a terminate passed over as a failure, because what it
+		# says is that nothing is deployed.
+		next if !$include_failed && $deployment->lookup('result') eq $deployment->action_failed
+			&& !$deployment->deleted_deployment;
 		next if grep { !$deployment->has_artifact($_) } @required;
 		return $deployment;
 	}
@@ -150,17 +157,37 @@ sub latest_successful {
 sub current_state {
 	my ($self) = @_;
 
-	my @deployments = $self->find();
-	if (!@deployments) {
-		# Check if there is exodus data - we're not checking if the manifest store is the repository,
-		# because we may have just changed it to hybrid or exodus, but the old data is still there.
-		my $exodus_data = $self->env->exodus_lookup('.', {});
-		return 'deployed' if (keys %$exodus_data);
-		return 'undeployed';
+	# The newest record that settles it: a successful deploy, or a terminate
+	# that deleted the deployment, which includes a failed one whose delete
+	# step went through.  FIXME: Cache, and clear on reset;
+	for my $deployment ($self->all) {
+		return 'terminated' if $deployment->deleted_deployment;
+		return 'deployed' if $deployment->action eq 'deploy' && $deployment->succeeded;
 	}
 
-	# FIXME: Cache, and clear on reset;
-	return $deployments[0]->action eq 'deploy' ? 'deployed' : 'terminated';
+	# Check if there is exodus data - we're not checking if the manifest store is the repository,
+	# because we may have just changed it to hybrid or exodus, but the old data is still there.
+	my $exodus_data = $self->env->exodus_lookup('.', {});
+	return 'deployed' if (keys %$exodus_data);
+	return 'undeployed';
+}
+# }}}
+
+# terminated_without_record - the deploy a terminate left no record over {{{
+#
+# An older Genesis removed a terminate's exodus data and then failed to write
+# the terminate's record, so the history still ends in the deploy before it.
+# The newest record that settles the state is that deploy, and the exodus
+# data it wrote is gone.
+sub terminated_without_record {
+	my ($self) = @_;
+	for my $deployment ($self->all) {
+		return undef if $deployment->deleted_deployment;
+		next unless $deployment->action eq 'deploy' && $deployment->succeeded;
+		my $exodus_data = $self->env->exodus_lookup('.', {});
+		return (ref($exodus_data) eq 'HASH' && keys %$exodus_data) ? undef : $deployment;
+	}
+	return undef;
 }
 # }}}
 
@@ -504,10 +531,9 @@ sub _base_artifacts {
 			# TODO: add the dev kit, the ops directory and the env and its ancestors.
 		};
 	} elsif ($action eq 'terminate') {
-		return {
-			log      => $env->deployment_cache_path_lookup('deploy_log'),
-			state    => $env->deployment_cache_path_lookup('state'),
-		};
+		# The terminate lists the files that outlived delete-env itself, because
+		# the deploy cache is gone by the time the record is built.
+		return {};
 	} else {
 		bail("Invalid action: %s", $action);
 	}

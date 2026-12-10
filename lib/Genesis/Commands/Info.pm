@@ -42,6 +42,10 @@ sub information {
 		$env->download_required_configs(@hooks);
 	}
 
+	# A terminate an older Genesis never recorded leaves the environment
+	# reading as deployed, so info says so before it shows that deploy.
+	$env->warn_terminated_without_record;
+
 	my $out = sprintf(
 		"\n#c{%s}\n\n#C{%s Deployment for Environment '}#M{%s}#C{'}\n\n",
 		"=" x terminal_width, uc($env->type), $env->name
@@ -253,6 +257,9 @@ sub information {
 						$artifact->{sha2} ? $artifact->{sha2} =~ s/^([a-f0-9]{6}).*([a-f0-9]{6})$/$1...$2/ir : 'n/a'
 					);
 				}
+			} else {
+				# A terminate that left no files behind archives none.
+				$out .= "[[  #I{             } >>#Ki{no artifacts}\n";
 			}
 		}
 
