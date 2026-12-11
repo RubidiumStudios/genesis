@@ -98,6 +98,7 @@ unit-tests/service_vault-descriptor_target_name.t # --vault takes a bare safe ta
 unit-tests/service_vault-unseal_strongbox.t  # unseal keeps safe's stderr, flags partial unseal
 unit-tests/service_vault-unseal_nodes.t     # per-node Raft unseal and leader wait, keys kept out of traces
 unit-tests/service_vault-unseal_break_glass.t  # BREAK GLASS: a failed unseal logs every key; do not remove
+unit-tests/service_vault-unseal_threshold.t  # unseal hands safe the vault's threshold of keys, not a fixed three
 unit-tests/service_vault-export_formats.t   # every safe export version read as v1; typed values refused
 unit-tests/service_vault_remote-core.t   # Service::Vault::Remote with mocks
 unit-tests/service_vault_remote-exit_status.t  # reaping the token renewer leaves the process's exit status alone
@@ -334,6 +335,7 @@ unit-tests/genesis_env-cpi_stated_name.t                  # bosh-configs.cpi.nam
 unit-tests/genesis_env-deployment_may_affect_secrets_vault.t  # self-hosted vault gate matches names, IPv6, and ranges
 unit-tests/genesis_env-remove_secrets_tree.t  # removing an env's secrets goes through the vault's clear and reports how safe ended
 unit-tests/genesis_env-ensure_vault_ready_for_exodus.t    # vault unseal before an exodus write
+unit-tests/genesis_env-holder_unseal.t    # key holders type their shares when no unseal keys are stored
 unit-tests/genesis_env_deployment-artifact_chunking.t     # exodus artifact chunking
 unit-tests/genesis_env_deployment-core.t                  # Deployment core
 unit-tests/genesis_env_deploymentmanager-core.t           # DeploymentManager core

@@ -2744,7 +2744,10 @@ B<Examples:>
 
 Fetches vault unseal keys from C<E<lt>secrets_mountE<gt>vault/seal/keys>
 and stores them at C<$self-E<gt>{unseal_keys}> for use by C<unseal>.
-At least 3 keys must be present. The keys are stored in a fixed order, with
+At least the Vault's threshold of keys must be present, which
+L</seal_threshold> reads from its seal status while the Vault still answers,
+whether that is fewer than three or more. A Vault that does not report a
+threshold is taken to need 3. The keys are stored in a fixed order, with
 C<key1> to C<keyN> in numeric order first and any other fields after them by
 name, so that every run offers them in the same order.
 
@@ -2758,8 +2761,15 @@ A Genesis environment object that provides the C<secrets_mount> method.
 
 =back
 
-B<Returns:> A two-element list C<($success, $message)>. C<$success> is C<1>
-on success or C<0> on failure. C<$message> is a human-readable status string.
+B<Returns:> The list C<($success, $message, $why, $counts)>. C<$success> is
+C<1> on success or C<0> on failure. C<$message> is a human-readable status
+string. C<$why> is C<'none'> when no keys are stored at all, which tells the
+caller that the Vault's key holders may still type their shares, and
+C<'too-few'> when fewer keys are stored than the Vault needs. It is absent on
+success. With C<'too-few'>, C<$counts> is a hashref holding C<needed>, the
+number of keys the Vault needs, C<found>, the number stored, and
+C<reported>, which is C<1> when the Vault reported its threshold and C<0>
+when 3 was assumed.
 
 B<Examples:>
 
@@ -2771,18 +2781,154 @@ B<Examples:>
   }
   # Returns: (1, 'Successfully fetched vault unseal keys from ...')
 
+  my ($ok, $msg, $why) = $vault->fetch_unseal_keys($env);
+  # Returns: (0, 'Vault unseal keys not found at ...', 'none') when nothing is stored
+  # Returns: (0, 'Insufficient unseal keys found at ...: Need at least 5, found 3',
+  #           'too-few', {needed => 5, found => 3, reported => 1})
+
+=head2 hold_typed_unseal_keys
+
+  my $count = $vault->hold_typed_unseal_keys(@shares);
+
+Holds unseal key shares that the vault's key holders typed, for a vault whose
+keys are not stored anywhere Genesis can read. L</unseal> and
+L</unseal_cluster> use them exactly as they use keys from
+L</fetch_unseal_keys>. Each share is registered with L<Genesis::Log> under the
+label C<vault-unseal-key>, as fetched keys are, so no log writes it. The
+object also notes that its keys were typed, so that
+L</_log_unseal_keys_for_recovery> never writes them down.
+L</fetch_unseal_keys> clears that note, because stored keys are the last copy
+once the vault is sealed. The caller lets them go with L</drop_unseal_keys>
+once the vault is open.
+
+B<Parameters:>
+
+=over 4
+
+=item @shares
+
+The shares, in the order they were typed.
+
+=back
+
+B<Returns:> The number of shares now held.
+
+B<Examples:>
+
+  $vault->hold_typed_unseal_keys(@shares);
+  my $outcome = $vault->unseal_cluster(90, @nodes);
+  $vault->drop_unseal_keys;
+
+=head2 drop_unseal_keys
+
+  $vault->drop_unseal_keys();
+
+Lets go of every unseal key this object holds, whether fetched or typed.
+This removes only the object's own copy. Each key stays on the
+L<Genesis::Log> redaction list, in its escaped forms, for the life of the
+process. That is deliberate, because a later log line that happened to
+contain a key would otherwise be written in the clear.
+
+B<Returns:> Nothing.
+
+B<Examples:>
+
+  $vault->drop_unseal_keys();
+  # $vault->unseal() now fails with "No unseal keys available"
+
+=head2 seal_status
+
+  my $state = $vault->seal_status();
+  my $state = $vault->seal_status($node);
+  my $state = $vault->seal_status($node, $max_time);
+
+Reads a vault's seal status. With no C<$node>, it asks the target with
+C<safe vault status -format=json>, so the target's own address, TLS
+settings, and namespace apply. C<vault status> exits with 2 for a sealed
+vault and still prints its status, so the exit code is not consulted. With a
+C<$node>, it asks that node's own C<sys/seal-status> through
+L</_node_request>. The status holds no secret, and its output is traced.
+
+B<Parameters:>
+
+=over 4
+
+=item $node
+
+Optional. One node's address, written as for L</unseal_nodes>. Pass
+C<undef> to ask the target while giving C<$max_time>.
+
+=item $max_time
+
+Optional. The most seconds the request may take. A node's request is handed
+it as L</_node_request>'s own cap. For the target, the engine behind safe is
+handed it, rounded up to a tenth of a second, as C<VAULT_CLIENT_TIMEOUT> and
+C<BAO_CLIENT_TIMEOUT>, since its client otherwise waits sixty seconds.
+
+=back
+
+B<Returns:> The decoded status as a hashref, with C<sealed>, C<t> (the
+threshold), C<n>, and C<progress> among its keys, or C<undef> when the vault
+did not answer with a status.
+
+B<Examples:>
+
+  my $state = $vault->seal_status();
+  # Returns: {sealed => 1, t => 3, n => 5, progress => 0, ...}
+
+  my $state = $vault->seal_status('10.0.0.6:443');
+  # Returns: that node's status, or undef when it does not answer
+
+  my $state = $vault->seal_status(undef, 4.5);
+  # Returns: the target's status, or undef when it does not answer within 4.5s
+
+=head2 seal_threshold
+
+  my $threshold = $vault->seal_threshold();
+  my $threshold = $vault->seal_threshold($node);
+
+Returns how many unseal keys the vault needs, from L</seal_status> of the
+target or of C<$node>.
+
+B<Parameters:>
+
+=over 4
+
+=item $node
+
+Optional. One node's address, written as for L</unseal_nodes>.
+
+=back
+
+B<Returns:> A positive whole number, or C<undef> when the vault did not say.
+
+B<Examples:>
+
+  my $threshold = $vault->seal_threshold() // 3;
+  # Returns: 3 for a vault initialized with five keys and a threshold of three
+
 =head2 unseal
 
   my ($out, $rc, $err) = $vault->unseal();
 
 Unseals the vault cluster using the unseal keys previously fetched by
-C<fetch_unseal_keys>. Uses the first three stored keys (as required by
-C<safe unseal>). Retries up to three times on failure, pausing briefly
-between attempts but not after the last one.
+C<fetch_unseal_keys>. C<safe unseal> reads the vault's threshold and asks for
+that many keys, so this reads the same threshold with L</seal_threshold> and
+hands over exactly that many, the first ones held. A vault that does not
+state its threshold is handed three. Shares held through
+L</hold_typed_unseal_keys> were asked for by a sealed node's own threshold,
+so all of them are handed over, and the threshold is not read again.
+Holding fewer keys than the threshold is an error, and C<safe> is not run, though stored keys are still written to
+the trace log by L</_log_unseal_keys_for_recovery>, as for any failed
+unseal. Retries up to three times on failure,
+pausing briefly between attempts but not after the last one.
 
 Returns immediately with success if the vault is already unsealed.
 
-C<fetch_unseal_keys> must be called first.
+Keys must be held first, through C<fetch_unseal_keys> or
+L</hold_typed_unseal_keys>. Holding none fails at once, saying that no keys
+were read from the vault before the deploy and none were entered by its key
+holders.
 
 B<How far this reaches:> C<safe unseal> only covers the whole cluster when
 Strongbox is enabled for the target -- it asks Strongbox for every node's
@@ -2887,7 +3033,13 @@ C<unsealed> (C<1> or C<0>), and C<message>, which says whether the node was
 already unsealed, was unsealed, was unreachable, presented a certificate that
 failed verification, refused to reset, stopped answering, was not reached
 before the deadline, stayed sealed through every combination of keys, needed
-more keys than were fetched, or had no keys fetched at all.
+more keys than were fetched, or had no keys fetched at all. A node that stays
+sealed after judging at least one full round of keys and turning it down,
+in this pass or an earlier one, also carries C<rejected> set to C<1>. Only
+such a node shows that a key is wrong, since a round cut short or a node
+that never answered says nothing about the keys. A sealed node that no later
+pass could open, because it turned down every round, needed more keys than
+were fetched, or had none fetched, carries C<final> set to C<1>.
 
 B<Examples:>
 
@@ -2938,7 +3090,10 @@ C<$timeout> seconds of wall-clock time. No request starts after the deadline,
 and each one is capped at the time that remains. It runs L</unseal_nodes> over
 every node, and while fewer than a quorum are open it pauses a few seconds and
 asks the closed nodes again, since a node may still be starting. A round of
-keys that failed on a node is never sent to it again. Once a quorum is open it
+keys that failed on a node is never sent to it again. A node that has turned
+down every round, or that needs more keys than are held, is not asked again,
+and once no closed node is left that another pass could open, the waiting
+stops, so a wrong key does not cost the whole bound. Once a quorum is open it
 waits for an active node with L</wait_for_active_node> and then, if time
 remains, gives any node that is still closed one more try, so the cluster ends
 fully unsealed whenever every node can be reached in time. Without a quorum
@@ -3090,7 +3245,9 @@ what it logs.>
 
 Writes every unseal key this vault object holds to the trace log, in the
 clear, under a line that says the unseal failed. L</unseal> calls it for
-each attempt that fails, and L</unseal_cluster> calls it when the nodes
+each attempt that fails, and once when it holds fewer keys than the vault's
+threshold and refuses before C<safe> runs. L</unseal_cluster> calls it when
+the nodes
 it opened fall short of a quorum. Nothing calls it for an unseal that
 works.
 
@@ -3109,6 +3266,11 @@ is the one place they cannot be read from. The entry is marked
 C<unscrubbed> for L<Genesis::Log>, because the keys are registered
 credentials and the scrub would otherwise strike them.
 
+Shares that the key holders typed, through L</hold_typed_unseal_keys>, are
+never logged. They are not the last copy, because each holder still has
+one, so writing them down would only leave a copy where nobody meant one to
+be. The line still says the unseal failed, and that the shares were typed.
+
 B<Parameters:>
 
 =over 4
@@ -3121,9 +3283,11 @@ far short of a quorum a cluster fell.
 =item $used
 
 Optional. A note on which keys were used, set after "all available keys".
-It defaults to C< (first three used)>, which is what C<safe unseal> is
-handed; the cluster unseal passes the empty string, since it offers each
-node the keys one at a time.
+It defaults to C< (first three used)>. L</unseal> passes the number it
+handed C<safe unseal>, which is the vault's threshold, or says that none
+were used when it holds too few, and the cluster
+unseal passes the empty string, since it offers each node the keys one at a
+time.
 
 =back
 

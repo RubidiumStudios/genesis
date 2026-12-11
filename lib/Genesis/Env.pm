@@ -9,7 +9,7 @@ use base 'Genesis::Base'; # for _memoize
 use Genesis; # We import 50% of the functions provided, so more efficient to just use promiscuous import
 use Genesis::State qw/envset under_test in_callback/;
 use Genesis::Term qw/csprintf wrap fix_wrap plain_error decolorize in_controlling_terminal bullet/;
-use Genesis::UI qw/prompt_for_boolean prompt_for_line prompt_for_choice new_prompt_for_choice/;
+use Genesis::UI qw/prompt_for_boolean prompt_for_line prompt_for_choice new_prompt_for_choice prompt_for_password/;
 use Genesis::Commands qw/current_command known_commands/;
 use Genesis::Exit qw/CONFIG UNAVAILABLE/;
 use Genesis::Env::ManifestProvider;
@@ -35,6 +35,7 @@ use File::Path qw/rmtree/;
 use IO::Compress::Gzip qw/gzip $GzipError/;
 use IO::Uncompress::Gunzip qw/gunzip $GunzipError/;
 use JSON::PP qw/encode_json decode_json/;
+use List::Util ();
 use MIME::Base64 qw/encode_base64 decode_base64/;
 use POSIX qw/strftime/;
 use Sys::Hostname ();
@@ -5537,14 +5538,70 @@ sub _pre_deploy {
 	# Check if this deployment might affect the vault being used for secrets
 	if ($self->_deployment_may_affect_secrets_vault()) {
 		# Fetch vault unseal keys if available (for post-deploy unsealing)
-		my ($success, $message) = $self->vault->fetch_unseal_keys($self);
-		if (!$success) {
+		my ($success, $message, $why, $counts) = $self->vault->fetch_unseal_keys($self);
+		my $none_stored = !$success && ($why // '') eq 'none';
+		if ($none_stored && $opts{'dry-run'}) {
+			# A dry run never restarts the vault, so no unseal follows it, and
+			# nobody needs a terminal to type a share into.
+			debug("[[ERROR: >>%s", $message);
+			warning(
+				"No unseal keys are stored at #C{%svault/seal/keys}.  This dry run does ".
+				"not restart the vault, but a real deploy that does will need the ".
+				"vault's key holders to type its threshold of unseal key shares once ".
+				"BOSH finishes, so run that deploy from a terminal with them on hand.",
+				$self->secrets_mount
+			);
+		} elsif ($none_stored && in_controlling_terminal && !$noprompt) {
+			# Keys held by people rather than stored: the holders type their
+			# shares after BOSH, in _ensure_vault_ready_for_exodus.
+			debug("[[ERROR: >>%s", $message);
+			warning(
+				"No unseal keys are stored at #C{%svault/seal/keys}.  If this deploy ".
+				"leaves the vault sealed, its key holders will be asked for the ".
+				"vault's threshold of unseal key shares after BOSH finishes, so ".
+				"keep them on hand.",
+				$self->secrets_mount
+			);
+			$self->{deployment_state}{unseal_keys_from_holders} = 1;
+		} elsif ($none_stored) {
+			# Nobody can type a share after BOSH: there is no terminal, or --yes
+			# said that this run asks nothing.
+			debug("[[ERROR: >>%s", $message);
+			my $terminal = in_controlling_terminal;
+			bail(
+				"Cannot proceed with deployment - vault unsealing may be required after ".
+				"deployment and no unseal keys are stored, so the vault's key holders ".
+				"would have to type their shares once BOSH finishes, and %s.%s  Run the ".
+				"deploy from a terminal%s, without piping its output, with the key ".
+				"holders on hand to type their shares.",
+				join(', and ',
+					($noprompt ? ('this run was given #y{--yes}, which means it asks nothing') : ()),
+					($terminal ? () : ('this run has no terminal for them to type into'))
+				),
+				$terminal ? '' :
+					"  A run has a terminal only when both its input and its output are ".
+					"one, so a deploy piped through #C{tee} has none.",
+				$noprompt ? ' without #y{--yes}' : ''
+			);
+		} elsif (!$success && ($why // '') eq 'too-few') {
+			debug("[[ERROR: >>%s", $message);
+			bail(
+				"Cannot proceed with deployment - vault unsealing may be required after ".
+				"deployment, but only %d unseal %s stored at #C{%svault/seal/keys}, and ".
+				"the vault needs %d%s.  Store at least %d keys there, as #C{key1} ".
+				"through #C{key%d}, and deploy again.",
+				$counts->{found}, $counts->{found} == 1 ? 'key is' : 'keys are', $self->secrets_mount,
+				$counts->{needed},
+				$counts->{reported} ? '' : " (it did not report its threshold, so 3 is assumed)",
+				$counts->{needed}, $counts->{needed}
+			);
+		} elsif (!$success) {
 			debug("[[ERROR: >>%s", $message);
 			bail(
 				"Cannot proceed with deployment - vault unsealing will be required after deployment ".
 				"but no unseal keys are available. Please ensure unseal keys are stored at:\n".
 				"[[  >>#C{%s}vault/seal/keys:key[1-N]\n".
-				"#Ki(where N is 3 or greater, normally 5)",
+				"#Ki(where N is at least the vault's unseal threshold, or 3 when the vault does not report one)",
 				$self->secrets_mount
 			);
 		} else {
@@ -6077,25 +6134,64 @@ sub _ensure_vault_ready_for_exodus {
 	my @nodes = @{($self->{deployment_state} // {})->{secrets_vault_nodes} // []};
 	my $cluster = @nodes > 1;
 
-	# With Strongbox on, safe unseal walks every node itself, so it stays the
-	# first resort there.  The cluster pass below still finishes the job if
-	# the vault is not ready afterwards, for instance while no leader exists.
-	my $status = $self->vault->status;
-	if ($status eq 'sealed' && (!$cluster || $self->vault->strongbox)) {
-		$self->notify("vault is sealed - attempting to unseal...");
-		my ($out, $rc, $err) = $self->vault->unseal;
-		if ($rc) {
-			error(
-				"Failed to unseal vault: %s\n\n%s", $err || $out,
-				"#Yi{Exodus data update may fail due to sealed vault}"
-			);
-		} else {
-			info('[[  #g@{+} >>Vault unsealed successfully');
+	# A vault with no stored keys is unsealed with shares its holders type
+	# now.  They go through the same paths below that stored keys take.  A
+	# wrong share is found out only once the vault has the threshold, and
+	# nobody can tell which share it was, so while a node is still sealed the
+	# holders may enter their shares again, up to three times in all.
+	my ($status, $attempts, $rejected) = (undef, 3, 0);
+	for my $attempt (1 .. $attempts) {
+		my ($typed, $stopped) = $self->_ask_holders_for_unseal_keys(
+			{attempt => $attempt, attempts => $attempts, noprompt => $noprompt, rejected => $rejected}, @nodes
+		);
+		# The holders declined, or the vault cannot say how many shares it
+		# needs.  No key can arrive, so nothing is tried and nothing waits.
+		if ($stopped) {
+			$status = $self->vault->status;
+			last;
 		}
+
+		# With Strongbox on, safe unseal walks every node itself, so it stays
+		# the first resort there.  The cluster pass below still finishes the
+		# job if the vault is not ready afterwards, for instance while no
+		# leader exists.
 		$status = $self->vault->status;
+		if ($status eq 'sealed' && (!$cluster || $self->vault->strongbox)) {
+			$self->notify("vault is sealed - attempting to unseal...");
+			my ($out, $rc, $err) = $self->vault->unseal;
+			if ($rc) {
+				error(
+					"Failed to unseal vault: %s\n\n%s", $err || $out,
+					"#Yi{Exodus data update may fail due to sealed vault}"
+				);
+			} else {
+				info('[[  #g@{+} >>Vault unsealed successfully');
+			}
+			$status = $self->vault->status;
+		}
+		# Typed shares were asked for because some node was sealed, and the
+		# target answering ok says nothing about the nodes behind it.
+		if ($cluster && ($status ne 'ok' || $typed)) {
+			($status, my $outcome) = $self->_unseal_secrets_vault_cluster(@nodes);
+			# Only a node that judged the full set of shares and turned it down
+			# shows that one was wrong.
+			$rejected = (grep {$_->{rejected}} @{$outcome->{nodes} // []}) ? 1 : 0;
+			# The shares are about to go, and nobody can open a node that is
+			# still sealed without gathering the key holders again.
+			my @sealed = map {$_->{address}} grep {!$_->{unsealed}} @{$outcome->{nodes} // []};
+			warning(
+				"Vault %s %s %s still sealed, and Genesis is now letting the key holders' ".
+				"shares go.  The vault works while a quorum is open, but with less ".
+				"room for a node to fail, so have the key holders unseal %s by hand.",
+				@sealed == 1 ? 'node' : 'nodes', join(', ', map {"#C{$_}"} @sealed),
+				@sealed == 1 ? 'is' : 'are', @sealed == 1 ? 'it' : 'them'
+			) if $typed && $status eq 'ok' && @sealed;
+		} else {
+			$rejected = 0;
+		}
+		$self->vault->drop_unseal_keys if $typed;
+		last unless $typed && $status ne 'ok';
 	}
-	$status = $self->_unseal_secrets_vault_cluster(@nodes)
-		if $cluster && $status ne 'ok';
 	return 1 if $status eq 'ok';
 
 	bail(
@@ -6108,6 +6204,146 @@ sub _ensure_vault_ready_for_exodus {
 	) if $noprompt || !in_controlling_terminal;
 
 	return 0;
+}
+
+# }}}
+# _ask_holders_for_unseal_keys - have the key holders type their shares {{{
+#
+# Only for a deploy that _pre_deploy marked because no unseal keys are
+# stored, only with a terminal to type into, and never under --yes, which
+# the optional hashref passes on as noprompt.  When any node of the
+# secrets vault is sealed, its own sys/seal-status gives the threshold, and
+# exactly that many distinct shares are asked for.  Each is registered with
+# the logger as soon as it is read, before anything else can see it.  An
+# empty answer, which is also what the end of input gives, stops the asking,
+# and no partial set is ever submitted.  An optional leading hashref names
+# the attempt and how many are allowed, so that a later attempt says why the
+# holders are being asked again.  Returns 1 when the vault now holds the
+# shares, or 0 when it does not.  In list context a second value is 1 when
+# the asking stopped short, because a holder gave an empty answer or the
+# vault did not say how many shares it needs, so that no key can arrive.
+sub _ask_holders_for_unseal_keys {
+	my $self = shift;
+	my $opts = ref($_[0]) eq 'HASH' ? shift : {};
+	my @nodes = @_;
+	return 0 unless ($self->{deployment_state} // {})->{unseal_keys_from_holders};
+	return 0 unless in_controlling_terminal;
+	return 0 if $opts->{noprompt};
+
+	my $vault = $self->vault;
+	my $limit = $ENV{GENESIS_VAULT_LEADER_WAIT} // '';
+	$limit = 90 unless $limit =~ /^[0-9]+$/;
+	my @answered = $self->_await_secrets_vault_seal_status($limit, @nodes);
+	bail(
+		"The deployment itself succeeded, but the vault did not answer within ".
+		"%ds, so its key holders could not be asked for their unseal key ".
+		"shares, and the exodus data for this deployment cannot be recorded.  ".
+		"Once the vault answers, have its key holders unseal every node, then ".
+		"re-run this deploy: the deployment is already up, and the re-run ".
+		"completes the exodus update.",
+		$limit
+	) unless @answered;
+	my @sealed = grep {$_->{sealed}} @answered;
+	return 0 unless @sealed;
+	my ($threshold) = grep {/^[1-9][0-9]*$/} map {$_->{t} // ''} @sealed;
+	unless ($threshold) {
+		error(
+			"The vault is sealed, but it did not report how many unseal key ".
+			"shares it needs, so its key holders cannot be asked for them."
+		);
+		return (0, 1);
+	}
+
+	if (($opts->{attempt} // 1) > 1) {
+		warning(
+			"The vault is still sealed after the shares were used.  %s  The key ".
+			"holders may each enter their share again, for attempt %d of %d.  An ".
+			"empty answer stops the asking.",
+			$opts->{rejected}
+				? "A node judged the full set of shares and turned it down, so at ".
+				  "least one of them was wrong."
+				: "That can mean that at least one share was wrong, or that a node ".
+				  "was not ready for them.",
+			$opts->{attempt}, $opts->{attempts} // $opts->{attempt}
+		);
+	} else {
+		$self->notify(
+			"vault is sealed, and no unseal keys are stored for it - %s of its key ".
+			"holders must each enter a share to unseal it.",
+			$threshold
+		);
+	}
+	my @shares;
+	while (@shares < $threshold) {
+		my $share = prompt_for_password(sprintf(
+			"Unseal key share %d of %d", scalar(@shares) + 1, $threshold
+		)) // '';
+		$share =~ s/^\s+|\s+$//g;
+		Genesis::Log::register_secret($share, 'vault-unseal-key');
+		unless (length($share)) {
+			error(
+				"No share was entered, so the vault stays sealed, and no share ".
+				"entered so far has been used."
+			);
+			return (0, 1);
+		}
+		if (grep {$_ eq $share} @shares) {
+			warning("That share was already entered.  Each share must come from a different key holder.");
+			next;
+		}
+		push @shares, $share;
+	}
+	$vault->hold_typed_unseal_keys(@shares);
+	return 1;
+}
+
+# }}}
+# _await_secrets_vault_seal_status - each node's seal status, once it answers {{{
+#
+# BOSH can finish while a node it restarted is still starting, and a node
+# that does not answer yet says nothing about whether it is sealed.  Each
+# node, or the target for a single-node vault, is asked every few seconds
+# until every one has answered or one says it is sealed, within $limit
+# seconds of wall-clock time.  Every request is capped at the time left, so
+# a node that holds a request cannot stretch the wait past the bound.  While
+# no node has answered, the target is asked in each round as well, since it
+# may be reachable where the nodes' own addresses are not, and its status
+# stands in for theirs when none of them answers in time.  A bound of zero
+# still makes one round, with each request allowed its usual time.  Returns
+# the statuses that came back, in node order, which is none at all when
+# nothing answered.
+sub _await_secrets_vault_seal_status {
+	my ($self, $limit, @nodes) = @_;
+	my $vault = $self->vault;
+	my $deadline = $vault->_now + $limit;
+	# The time a request may take, or undef when too little is left to start
+	# one.  Under a tenth of a second counts as none, as in unseal_nodes.
+	my $time = sub {
+		return 10 unless $limit > 0;
+		my $left = List::Util::min(10, $deadline - $vault->_now);
+		return $left >= 0.1 ? $left : undef;
+	};
+	my @asked = @nodes ? @nodes : (undef);
+	my (%answer, $target);
+	while (1) {
+		for my $i (grep {!$answer{$_}} 0 .. $#asked) {
+			my $cap = $time->() // last;
+			my $state = $vault->seal_status($asked[$i], $cap);
+			$answer{$i} = $state if $state;
+		}
+		if (@nodes && !%answer) {
+			my $cap = $time->();
+			$target = $vault->seal_status(undef, $cap) // $target if defined($cap);
+		}
+		last if scalar(CORE::keys(%answer)) == @asked || grep {$_->{sealed}} values(%answer);
+		last if !%answer && $target && $target->{sealed};
+		my $left = $deadline - $vault->_now;
+		last if $left <= 0;
+		$vault->_pause(List::Util::min(3, $left));
+	}
+	my @states = map {$answer{$_}} sort {$a <=> $b} CORE::keys(%answer);
+	push @states, $target if !@states && $target;
+	return @states;
 }
 
 # }}}
@@ -6149,7 +6385,8 @@ sub _unseal_secrets_vault_cluster {
 			$limit, $outcome->{open}, scalar(@nodes)
 		);
 	}
-	return $vault->status;
+	my $status = $vault->status;
+	return wantarray ? ($status, $outcome) : $status;
 }
 
 # }}}
