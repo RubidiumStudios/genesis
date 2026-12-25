@@ -304,6 +304,29 @@ subtest 'a half-finished unseal from an earlier attempt is reset first' => sub {
 	ok($bodies[0]{reset}, 'the first thing sent is a reset of the stale progress');
 };
 
+# Only a node that judged a full round and turned it down shows that a key
+# is wrong, and the caller words its advice from that.
+subtest 'a node that turns down a full round is marked as rejecting it' => sub {
+	my %nodes = (
+		'10.0.0.5' => sealed_node(accepts => []),
+		'10.0.0.6' => sealed_node(down => 1),
+		'10.0.0.7' => sealed_node(errors_first => 99),
+	);
+	my ($results) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => [@KEYS[0..2]])->unseal_nodes(qw/10.0.0.5 10.0.0.6 10.0.0.7/)
+	});
+	my %by = map {$_->{address} => $_} @$results;
+	ok($by{'10.0.0.5'}{rejected}, 'a node that judged the round wrong is marked');
+	ok(!$by{'10.0.0.6'}{rejected}, 'an unreachable node is not');
+	ok(!$by{'10.0.0.7'}{rejected}, 'nor is a node that refused keys before the round was complete');
+
+	%nodes = ('10.0.0.5' => sealed_node(accepts => [@KEYS[1..4]]));
+	($results) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => ['c3RhbGUta2V5', @KEYS[1..4]])->unseal_nodes('10.0.0.5')
+	});
+	ok($results->[0]{unsealed} && !$results->[0]{rejected}, 'and a node that opened with a later round is not');
+};
+
 subtest 'nodes that are already open, unreachable, or short of keys' => sub {
 	my %nodes = (
 		'10.0.0.5' => sealed_node(sealed => 0),
@@ -400,6 +423,23 @@ subtest 'unseal_cluster never repeats a round that already failed on a node' => 
 	is(scalar(key_calls([calls_to($calls, '10.0.0.5')])), 30,
 		'yet the ten combinations of three keys were each sent once');
 	cmp_ok($nodes{'10.0.0.5'}{resets} // 0, '<=', 10, 'and the node was reset only ahead of a round');
+};
+
+# A node that has turned down every combination of the keys, or that needs
+# more keys than are held, cannot be opened by asking again.
+subtest 'unseal_cluster stops waiting once no closed node can be opened' => sub {
+	my %nodes = (
+		'10.0.0.5' => sealed_node(accepts => []),
+		'10.0.0.6' => sealed_node(accepts => []),
+		'10.0.0.7' => sealed_node(threshold => 4),
+	);
+	my $start = $CLOCK;
+	my ($result, undef, undef, $pauses) = with_cluster(\%nodes, sub {
+		vault_at('https://10.0.0.5', keys => [@KEYS[0..2]])->unseal_cluster(90, qw/10.0.0.5 10.0.0.6 10.0.0.7/)
+	});
+	is($result->[0]{open}, 0, 'no node opens');
+	is($pauses, 0, 'and the cluster is not asked again');
+	cmp_ok($CLOCK - $start, '<', 10, 'so the bound is not waited out');
 };
 
 subtest 'unseal_cluster starts nothing after its deadline' => sub {
@@ -526,9 +566,11 @@ subtest "a failed single-target unseal conceals safe's words, and logs the keys 
 	# A stand-in safe that echoes the first key it reads on both stdout and
 	# stderr, and fails.  It runs through the real query and run, so this
 	# covers what run() writes to the trace, not just what unseal returns.
+	# Asked for the vault's status, it fails without reading anything, so
+	# the threshold falls back to three.
 	my $dir = tempdir(CLEANUP => 1);
 	open my $fh, '>', "$dir/safe" or die $!;
-	print $fh "#!/bin/sh\nread k\necho \"Key #1: \$k\"\necho \"unseal failed for key \$k\" >&2\nexit 1\n";
+	print $fh "#!/bin/sh\n[ \"\$1\" = vault ] && exit 1\nread k\necho \"Key #1: \$k\"\necho \"unseal failed for key \$k\" >&2\nexit 1\n";
 	close $fh;
 	chmod 0755, "$dir/safe";
 
@@ -551,7 +593,7 @@ subtest "a failed single-target unseal conceals safe's words, and logs the keys 
 	like($stderr, qr/\d+b of concealed stderr/, 'the trace notes the stderr it concealed');
 	unlike($stderr, qr/unseal failed for key \Q$KEYS[0]\E/, "safe's own words about a key are not in the trace");
 	# The break glass: the unseal has failed, so the keys are logged.
-	like($stderr, qr/all available keys \(first three used\):.*\Q$KEYS[0]\E.*\Q$KEYS[-1]\E/s,
+	like($stderr, qr/all available keys \(first 3 used\):.*\Q$KEYS[0]\E.*\Q$KEYS[-1]\E/s,
 		'every key is in the trace, under the line that says the unseal failed');
 	ok(!mentions_a_key(join("\n", grep {defined} @result)), 'no key in the returned output or error');
 	like($result[2], qr/unseal failed for key <redacted>/, 'a key that safe echoed is replaced, not dropped');

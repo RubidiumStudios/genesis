@@ -1680,17 +1680,99 @@ sub fetch_unseal_keys {
 			|| $a cmp $b
 	} CORE::keys(%$stored);
 	$self->{unseal_keys} = [map {$stored->{$_}} @names];
+	# Stored keys are the last copy once the vault is sealed, so the break
+	# glass logs them, whatever this object held before.
+	delete($self->{unseal_keys_typed});
 	Genesis::Log::register_secret($_, 'vault-unseal-key') for @{$self->{unseal_keys}};
 	my $key_count = scalar(@{$self->{unseal_keys}});
 
-	# Check if the keys path exists
-	return (0, "Vault unseal keys not found at #C{$keys_path}")
+	# Check if the keys path exists.  'none' tells a caller that nothing is
+	# stored at all, so the key holders may still type their shares.
+	return (0, "Vault unseal keys not found at #C{$keys_path}", 'none')
 		unless ($key_count);
 
-	return (0, "Insufficient unseal keys found at #C{$keys_path}: Need at least 3, found $key_count")
-		unless $key_count >= 3;
+	# The vault still answers before the deploy, so its seal status says how
+	# many keys it needs, whether that is fewer than three or more.  A vault
+	# that does not say is taken to need three, as before.
+	my $threshold = $self->seal_threshold;
+	my $needed = $threshold // 3;
+	return (
+		0, "Insufficient unseal keys found at #C{$keys_path}: Need at least $needed, found $key_count",
+		'too-few', {needed => $needed, found => $key_count, reported => defined($threshold) ? 1 : 0}
+	) unless $key_count >= $needed;
 
 	return (1, sprintf("Successfully fetched vault unseal keys from #C{%s}", $keys_path));
+}
+
+# }}}
+# hold_typed_unseal_keys - hold shares that the key holders typed {{{
+#
+# For a vault whose keys are not stored anywhere Genesis can read, the
+# holders type their shares after the deploy, and unseal and unseal_cluster
+# use them exactly as they use fetched keys.  Each one is registered with
+# the logger, as fetch_unseal_keys registers what it reads.  The caller lets
+# them go with drop_unseal_keys once the vault is open.
+sub hold_typed_unseal_keys {
+	my ($self, @keys) = @_;
+	Genesis::Log::register_secret($_, 'vault-unseal-key') for @keys;
+	$self->{unseal_keys} = [@keys];
+	$self->{unseal_keys_typed} = 1;
+	return scalar(@keys);
+}
+
+# }}}
+# drop_unseal_keys - let go of every unseal key this object holds {{{
+#
+# Only this object's copy goes.  Each key stays on the logger's redaction
+# list for the life of the process, on purpose, so that any later line
+# that happens to contain one is still struck.
+sub drop_unseal_keys {
+	my ($self) = @_;
+	delete($self->{unseal_keys});
+	delete($self->{unseal_keys_typed});
+	return;
+}
+
+# }}}
+# seal_status - a vault's seal status, from its target or from one node {{{
+#
+# With no node, this asks through safe, so the target's own address, TLS
+# settings, and namespace apply.  `vault status` exits 2 for a sealed vault
+# and still prints its status, so the exit code is not consulted.  With a
+# node, given as for unseal_nodes, it asks that node's own sys/seal-status.
+# The status holds no secret.  An optional $max_time caps the request in
+# seconds: a node's request is handed it as _node_request's own cap, and
+# the engine behind safe is handed it as its client timeout, which it reads
+# from VAULT_CLIENT_TIMEOUT, or BAO_CLIENT_TIMEOUT for OpenBao, and which is
+# otherwise sixty seconds.  Returns the decoded status, or undef when the
+# vault did not answer with one.
+sub seal_status {
+	my ($self, $node, $max_time) = @_;
+	my $state;
+	if (defined($node)) {
+		$state = $self->_node_request($node, 'GET', 'sys/seal-status', undef, $max_time);
+	} else {
+		my %timeout;
+		if (defined($max_time) && $max_time > 0) {
+			# Rounded up to a tenth of a second, as _node_request rounds.
+			my $timeout = sprintf('%.1fs', max(1, POSIX::ceil($max_time * 10 - 1e-9)) / 10);
+			%timeout = (VAULT_CLIENT_TIMEOUT => $timeout, BAO_CLIENT_TIMEOUT => $timeout);
+		}
+		my ($out) = $self->query(
+			{output => 'reveal', stderr => 0, env => {%timeout}},
+			'vault', 'status', '-format=json'
+		);
+		$state = eval {decode_json($out // '')};
+	}
+	return (CORE::ref($state) eq 'HASH' && exists($state->{sealed})) ? $state : undef;
+}
+
+# }}}
+# seal_threshold - how many unseal keys the vault needs {{{
+sub seal_threshold {
+	my ($self, $node) = @_;
+	my $t = (($self->seal_status($node) // {})->{t}) // '';
+	return $t =~ /^[1-9][0-9]*$/ ? $t + 0 : undef;
 }
 
 # }}}
@@ -1700,17 +1782,31 @@ sub unseal {
 
 	# Check if we have stored unseal keys
 	unless ($self->{unseal_keys} && @{$self->{unseal_keys}}) {
-		return ("No unseal keys available", 1, "fetch_unseal_keys() must be called first");
+		return ("No unseal keys available", 1,
+			"there are no unseal keys to use, since none were read from the vault ".
+			"before the deploy and none were entered by its key holders");
 	}
 
-	# Check if we have at least 3 keys (required by safe unseal)
-	unless (@{$self->{unseal_keys}} >= 3) {
-		return ("Insufficient unseal keys available", 1, sprintf("safe unseal requires 3 keys, but only %d available", scalar(@{$self->{unseal_keys}})));
+	# safe unseal reads the vault's threshold and asks for that many keys, so
+	# exactly that many are handed to it.  A vault that does not say is
+	# handed three, which is what safe's default of five keys needs.  Typed
+	# shares were asked for by a sealed node's own threshold, so they are
+	# already that many, and asking again could only get it wrong.
+	my $threshold = $self->{unseal_keys_typed}
+		? scalar(@{$self->{unseal_keys}})
+		: ($self->seal_threshold // 3);
+	unless (@{$self->{unseal_keys}} >= $threshold) {
+		# BREAK GLASS: the unseal has failed before safe ran, and stored keys
+		# are still the last copy.  See _log_unseal_keys_for_recovery.
+		$self->_log_unseal_keys_for_recovery('', sprintf(" (none used, since the vault needs %d)", $threshold));
+		return ("Insufficient unseal keys available", 1, sprintf(
+			"the vault needs %d unseal keys, but only %d are available",
+			$threshold, scalar(@{$self->{unseal_keys}})
+		));
 	}
 
 	# Use safe unseal which unseals all vault instances in the cluster
-	# safe unseal expects exactly 3 keys, so take the first 3
-	my @keys_to_use = @{$self->{unseal_keys}}[0..2];
+	my @keys_to_use = @{$self->{unseal_keys}}[0 .. $threshold - 1];
 	my $keys_input = join("\n", @keys_to_use) . "\n";
 
 	# Use the stdin option with query to pass keys to safe unseal.  safe's
@@ -1733,7 +1829,7 @@ sub unseal {
 			return ($self->_redact_unseal_keys($out), 0, '');
 		}
 
-		$self->_log_unseal_keys_for_recovery(sprintf("[Attempt %s] ", $tries));
+		$self->_log_unseal_keys_for_recovery(sprintf("[Attempt %s] ", $tries), sprintf(" (first %d used)", $threshold));
 		$self->_pause(2) if $tries < $max_tries; # nothing to wait for before giving up
 	}
 
@@ -1771,11 +1867,21 @@ sub unseal {
 # the rule everywhere else in Genesis, and this is the exception to it.
 #
 # It is called only when an unseal has failed: by unseal for each attempt
-# that fails, and by unseal_cluster when it falls short of a quorum.  An
+# that fails, and when it holds fewer keys than the vault needs, and by
+# unseal_cluster when it falls short of a quorum.  An
 # unseal that works logs no key, and service_vault-unseal_break_glass.t
 # holds all of that.
 sub _log_unseal_keys_for_recovery {
 	my ($self, $prefix, $used) = @_;
+	# Typed shares are not the last copy, because each holder still has one.
+	if ($self->{unseal_keys_typed}) {
+		logger->trace(
+			{offset => 1},
+			"%sFailed to unseal vault cluster at #M{%s} - the shares were typed by their holders, so none is logged",
+			$prefix // '', $self->endpoint
+		);
+		return;
+	}
 	logger->trace(
 		{unscrubbed => 1, offset => 1},
 		"%sFailed to unseal vault cluster at #M{%s} - all available keys%s:\n%s",
@@ -1836,11 +1942,12 @@ sub unseal_nodes {
 			next;
 		}
 		unless (@keys) {
-			$result->{message} = 'sealed, and no unseal keys were fetched';
+			@$result{qw/message final/} = ('sealed, and no unseal keys were fetched', 1);
 			next;
 		}
 		my $threshold = ($state->{t} // '') =~ /^[1-9][0-9]*$/ ? $state->{t} : 3;
 		if ($threshold > @keys) {
+			$result->{final} = 1;
 			$result->{message} = sprintf(
 				'sealed, and it needs %d unseal keys where only %d were fetched',
 				$threshold, scalar(@keys)
@@ -1899,6 +2006,11 @@ sub unseal_nodes {
 			$opened = $state && exists($state->{sealed}) && !$state->{sealed};
 			$failure = $problem unless $state;
 		}
+		# A node that judged a full round and turned it down has shown that a
+		# key in that round is wrong, which nothing else here can show.  Once
+		# it has turned down every round, asking it again cannot open it.
+		$result->{rejected} = 1 if !$opened && %{$failed->{$node} // {}};
+		$result->{final} = 1 if !$opened && !$failure && !$cut_short;
 		@$result{qw/unsealed message/} = $opened
 			? (1, 'unsealed')
 			: (0, $failure // ($cut_short
@@ -1915,7 +2027,9 @@ sub unseal_nodes {
 # request starts after the deadline, and each one is capped at the time left.
 # Nodes that are still starting when first asked are asked again every few
 # seconds until a quorum is open, and a round of keys that failed on a node
-# is never sent to it again.  With a quorum, this waits for an active node
+# is never sent to it again.  A node that has turned down every round, or
+# that needs more keys than are held, is not asked again, and when no closed
+# node is left that another pass could open, the waiting stops.  With a quorum, this waits for an active node
 # and then, if time remains, gives any node that is still closed one more
 # try.  Without a quorum no leader can be elected, so it does not wait for
 # one.  Returns a hashref with the per-node results, the active node's
@@ -1933,9 +2047,12 @@ sub unseal_cluster {
 	my %result = map {$_->{address} => $_}
 		$self->unseal_nodes($timeout > 0 ? $pass : {failed_rounds => $pass->{failed_rounds}}, @nodes);
 	my $open = sub {scalar(grep {$result{$_}{unsealed}} @nodes)};
-	my $closed = sub {grep {!$result{$_}{unsealed}} @nodes};
+	# Closed nodes that another pass might still open.  One that has turned
+	# down every round of keys, or that needs more keys than are held, is
+	# left out, since asking it again cannot change anything.
+	my $closed = sub {grep {!$result{$_}{unsealed} && !$result{$_}{final}} @nodes};
 
-	while ($open->() < $quorum && $left->() > 0) {
+	while ($open->() < $quorum && $left->() > 0 && $closed->()) {
 		my $wait = max(0, min(3, $left->()));
 		$self->_pause($wait) if $wait > 0;
 		last if $left->() <= 0;

@@ -136,6 +136,10 @@ subtest 'the pre-flight key checks are untouched' => sub {
 	my $no_keys = Service::Vault->new(
 		'https://vault.example.com', 'ops', 1, '', 1, '/secret/'
 	);
+	# The vault is not asked for its threshold, so three is required.
+	no warnings qw/redefine once/;
+	local *Service::Vault::seal_status = sub { undef };
+	use warnings qw/redefine once/;
 	my ($out, $rc) = $no_keys->unseal;
 	ok($rc, 'no stored keys is still an error');
 

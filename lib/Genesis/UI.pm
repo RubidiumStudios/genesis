@@ -76,6 +76,32 @@ sub __open_controlling_terminal {
 	return $tty;
 }
 
+# __set_echo - turn terminal echo on or off; a seam for tests
+sub __set_echo {
+	system('stty', $_[0] ? 'echo' : '-echo');
+}
+
+# __echo_on_then - a signal handler that turns echo on, then does as before
+#
+# $previous is what %SIG held for the signal: code, a handler's name, or
+# nothing or DEFAULT, in which case the default action is taken once echo
+# is back.
+sub __echo_on_then {
+	my ($signal, $previous) = @_;
+	return sub {
+		__set_echo(1);
+		__prompt_print("\n");
+		if (ref($previous) eq 'CODE') {
+			return $previous->(@_);
+		} elsif (defined($previous) && $previous ne '' && $previous ne 'DEFAULT') {
+			no strict 'refs';
+			return &{$previous =~ /::/ ? $previous : "main::$previous"}(@_);
+		}
+		$SIG{$signal} = 'DEFAULT';
+		kill($signal, $$);
+	};
+}
+
 # __prompt_print - write prompt text where the person answering can see it
 sub __prompt_print {
 	my ($text) = @_;
@@ -188,7 +214,14 @@ sub __prompt_for_line {
 		# typed value is not displayed.  In non-TTY environments (tests,
 		# piped input) we read normally so test harnesses keep working.
 		my $hidden = $hide_response && in_controlling_terminal();
-		system('stty', '-echo') if $hidden;
+		# An interrupt during the read goes to the run's own handler, which
+		# ends the run, so echo is turned back on before that handler runs.
+		local $SIG{INT} = $SIG{INT};
+		local $SIG{TERM} = $SIG{TERM};
+		if ($hidden) {
+			$SIG{$_} = __echo_on_then($_, $SIG{$_}) for grep {($SIG{$_} // '') ne 'IGNORE'} qw/INT TERM/;
+			__set_echo(0);
+		}
 		my $in;
 		if (my $limit = $PROMPT_TIMEOUT) {
 			# A caller that set a limit is answered nothing once it passes,
@@ -202,7 +235,7 @@ sub __prompt_for_line {
 			};
 			alarm(0);
 			if ($timed_out) {
-				system('stty', 'echo') if $hidden;
+				__set_echo(1) if $hidden;
 				# Matched by its start, since a die handler such as Carp::Always
 				# appends a trace to the message.
 				die $@ unless $@ =~ /^prompt timed out\b/;
@@ -213,7 +246,7 @@ sub __prompt_for_line {
 			$in = <STDIN>;
 		}
 		if ($hidden) {
-			system('stty', 'echo');
+			__set_echo(1);
 			# Their Enter was not echoed; emit one so the next line of
 			# output is not glued to the prompt.
 			__prompt_print("\n");

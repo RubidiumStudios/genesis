@@ -75,6 +75,45 @@ subtest 'allows special characters in the entered password' => sub {
 		'special characters round-trip without escaping');
 };
 
+# At a terminal the prompt turns echo off for the read.  Ctrl-C during the
+# read goes to the run's own handler, which stops the run, so echo must be
+# turned back on first, or the terminal is left showing nothing typed.
+subtest 'an interrupt during a hidden read turns echo back on first' => sub {
+	my (@echo, $handler_ran);
+	no warnings 'redefine';
+	local *Genesis::UI::in_controlling_terminal = sub { 1 };
+	local *Genesis::UI::__set_echo = sub {
+		my ($on) = @_;
+		push @echo, $on ? 'on' : 'off';
+		# Ctrl-C arrives once echo is off, while the read is waiting.
+		$SIG{INT}->('INT') if !$on && @echo == 1;
+	};
+	local $SIG{INT} = sub { $handler_ran = join(',', @echo); die "interrupted\n" };
+	my $mine = $SIG{INT};
+	set_stdin("never read\n");
+	my $died;
+	stderr_from { $died = eval { prompt_for_password("Share"); 1 } ? '' : $@ };
+	reset_stdin();
+	like($died, qr/^interrupted\b/, "the run's own handler still runs, and stops the prompt");
+	is($handler_ran, 'off,on', 'after echo was turned back on');
+	is($SIG{INT}, $mine, 'and the handler is restored afterwards');
+};
+
+subtest 'a hidden read that is not interrupted turns echo off and on once' => sub {
+	my @echo;
+	no warnings 'redefine';
+	local *Genesis::UI::in_controlling_terminal = sub { 1 };
+	local *Genesis::UI::__set_echo = sub { push @echo, $_[0] ? 'on' : 'off' };
+	my $before = $SIG{INT};
+	set_stdin("hunter2\n");
+	my $result;
+	stderr_from { $result = prompt_for_password("Password") };
+	reset_stdin();
+	is($result, 'hunter2', 'the answer comes back');
+	is_deeply(\@echo, [qw/off on/], 'with echo turned off for the read and back on after it');
+	is($SIG{INT}, $before, 'and the interrupt handler is left as it was');
+};
+
 done_testing;
 
 # vim: ts=2 sw=2 sts=2 noet
